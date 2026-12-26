@@ -252,8 +252,11 @@ MODEL_PATHS=()
 NMODELS=0
 
 is_model_dir() {
+  # A model folder needs a real marker, not just any weight file: either a
+  # sharded index, or a config.json alongside at least one weight file.
+  # A lone *.safetensors (nested weights/, a stray download) is not enough.
   [ -f "$1/model.safetensors.index.json" ] && return 0
-  ls "$1"/*.safetensors >/dev/null 2>&1 && return 0
+  [ -f "$1/config.json" ] && ls "$1"/*.safetensors >/dev/null 2>&1 && return 0
   return 1
 }
 
@@ -264,16 +267,25 @@ collect_models() {
     parent="${root%/*}"
     tool=$(basename "$parent")
     # a model dir = a dir holding *.safetensors (handles omlx's
-    # .../models/<ns>/<model> and mtplx's flat .../models/<name>)
+    # .../models/<ns>/<model> and mtplx's flat .../models/<name>), with a
+    # config/index marker. If a parent and a nested folder both qualify, only
+    # the topmost counts — one model is one backup unit.
     while IFS= read -r d; do
       [ -z "$d" ] && continue
       is_model_dir "$d" || continue
+      local nested=0 j
+      if [ "$NMODELS" -gt 0 ]; then
+        for j in $(seq 0 $((NMODELS - 1))); do
+          case "$d" in "${MODEL_PATHS[$j]}"/*) nested=1 ;; esac
+        done
+      fi
+      [ "$nested" = "1" ] && continue
       MODEL_KEYS[$NMODELS]="$tool/${d#$root/}"
       MODEL_PATHS[$NMODELS]="$d"
       NMODELS=$((NMODELS + 1))
     done <<EOF
 $(find "$root" -name .cache -prune -o -name '*.safetensors' -print 2>/dev/null \
-  | sed 's|/[^/]*$||' | sort -u)
+  | sed 's|/[^/]*$||' | LC_ALL=C sort -u)
 EOF
   done
 }

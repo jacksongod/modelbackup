@@ -78,8 +78,17 @@ printf '{"config": true}' > "$OMLX_MODELS/TestModel/config.json"
 printf 'weights2' > "$MTPLX_MODELS/TestModelTwo/model.safetensors"
 printf '{"config": true}' > "$MTPLX_MODELS/TestModelTwo/config.json"
 
-# 1. Offline list with no records yet: both models are new.
+# Discovery decoys: a stray weight file with no config, and a nested weights/
+# folder inside a real model. Neither should become its own model.
+mkdir -p "$OMLX_MODELS/Stray" "$OMLX_MODELS/TestModel/weights"
+printf 'stray' > "$OMLX_MODELS/Stray/model.safetensors"
+printf 'nested' > "$OMLX_MODELS/TestModel/weights/model.safetensors"
+
+# 1. Offline list with no records yet: both models are new. The decoys
+# (stray weight file, nested weights/) must not become extra models.
 out=$(run_mbak --offline list) || fail "offline list failed"
+[ "$(printf '%s\n' "$out" | grep -cE '^[0-9]+[[:space:]]')" = "2" ] || fail "expected 2 models, got: $out"
+expect_not_contains "$out" "Stray"
 assert_status "$out" 1 "new"
 assert_status "$out" 2 "new"
 
