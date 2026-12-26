@@ -87,4 +87,5 @@ Command-line flags override the config file.
 
 - `mbak` — the tool (bash 3.2 compatible)
 - `config.example` — template; copy to `config` and edit
+- `tests/run_tests.sh` — fake-share test harness: `./tests/run_tests.sh`
 - `state/` — fingerprints and logs (gitignored)
