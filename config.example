@@ -1,0 +1,42 @@
+# mbak configuration template — copy to `config` and edit for your setup.
+# Plain shell KEY=value. Anything set in `config` overrides the built-in defaults.
+# Command-line flags override the config file.
+
+# ---- Where backups go ----------------------------------------------------
+NAS_HOST=192.168.1.10
+NAS_SHARE=myshare
+NAS_USER=youruser
+
+# Folder created inside the share: //192.168.1.10/myshare/modelbackups
+DEST_ROOT=modelbackups
+
+# ---- What gets backed up -------------------------------------------------
+SRC_ROOTS="$HOME/.omlx/models $HOME/.mtplx/models"
+
+# Excluded from both the transfer and the fingerprint.
+# .cache  = HuggingFace download bookkeeping (a few KB, regenerable)
+EXCLUDES=".cache .DS_Store ._* .Spotlight-V100 .Trashes"
+
+# ---- Behaviour -----------------------------------------------------------
+# How a copy on the share is checked — both for "is this already backed up?"
+# and in front of every delete:
+#   meta = compare file names + sizes. Fast, and it catches anything that changed
+#          shape. A corrupt copy of identical size would pass.
+#   sha  = read the copy back and compare sha256 of every file. Catches that,
+#          costs about 20 min per 100 GB.
+#   off  = trust the last fingerprint.
+# Set this to sha if you want byte proof before mbak will delete a local copy,
+# or run one-off with: ./mbak --verify=sha delete 3
+VERIFY=meta
+
+# Refuse to start a model's backup unless the share has (model size + this
+# many GB) free.
+MIN_FREE_GB=4
+
+# rsync: abort a transfer that stalls for this many seconds (dead link / sleeping NAS)
+RSYNC_TIMEOUT=120
+
+# Attempts per model before giving up. After a failure mbak re-checks that the
+# share still answers (8 s ceiling) and then retries the model; a dead link
+# stops the batch instead of hanging on it.
+MAX_TRIES=3

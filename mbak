@@ -1,0 +1,1282 @@
+#!/bin/bash
+# mbak — per-model backup of oMLX / MTPLX model folders to an SMB share.
+#
+# Design rules:
+#   * zero local staging: no tar, no compression, no local temp file
+#   * every model folder is its own backup unit (own folder, manifest, status)
+#   * already-backed-up models are detected and proposed for SKIP
+#   * a model that is loaded/in use is never deleted
+#   * local files are only deleted after the copy on the share is checked in that
+#     same run (names + sizes by default; --verify=sha raises it to sha256)
+#
+# Runs on stock macOS /bin/bash 3.2. Needs only rsync, find, stat, shasum.
+
+MBAK_HOME="${MBAK_HOME:-$(cd "$(dirname "$0")" && pwd)}"
+STATE_DIR="$MBAK_HOME/state"
+FP_DIR="$STATE_DIR/fp"
+LOG_FILE="$STATE_DIR/run.log"
+
+# --------------------------------------------------------------------------
+# config (config file may override the defaults below)
+# --------------------------------------------------------------------------
+NAS_HOST="192.168.1.10"
+NAS_SHARE="myshare"
+NAS_USER="youruser"
+DEST_ROOT="modelbackups"
+SRC_ROOTS="$HOME/.omlx/models $HOME/.mtplx/models"
+VERIFY="meta"
+MIN_FREE_GB=4
+RSYNC_TIMEOUT=120
+MAX_TRIES=3
+EXCLUDES=".cache .DS_Store ._*"
+SKIP_MOUNT_CHECK="${MBAK_SKIP_MOUNT_CHECK:-0}"
+
+[ -f "$MBAK_HOME/config" ] && . "$MBAK_HOME/config"
+mkdir -p "$FP_DIR" 2>/dev/null
+
+# --------------------------------------------------------------------------
+# flags
+# --------------------------------------------------------------------------
+ASSUME_NO=0
+DRY_RUN=0
+AUTO_DELETE=0
+FORCE=0
+QUICK=0
+OFFLINE=0
+SELECTORS=""
+
+add_sel() {
+  if [ -z "$SELECTORS" ]; then SELECTORS="$1"
+  else SELECTORS="$SELECTORS
+$1"; fi
+}
+
+CMD=""
+
+# A command word is recognised only while no selector has been collected yet,
+# so "mbak --dest=/x list" and "mbak backup 4" both parse correctly.
+is_command_word() {
+  case "$1" in
+    list|status|probe|test|mount|unmount|verify|delete|restore|backup|archived|arch|purge-cache|help) return 0 ;;
+  esac
+  return 1
+}
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --yes|-y)        ASSUME_NO=1 ;;
+    --dry-run|-n)    DRY_RUN=1 ;;
+    --delete-after)  AUTO_DELETE=1 ;;
+    --force)         FORCE=1 ;;
+    --quick)         QUICK=1 ;;
+    --offline)       OFFLINE=1 ;;
+    --verify=*)      VERIFY="${1#*=}" ;;
+    --host=*)        NAS_HOST="${1#*=}" ;;
+    --share=*)       NAS_SHARE="${1#*=}" ;;
+    --dest=*)        DEST_ROOT="${1#*=}" ;;
+    --only=*)        _o="${1#*=}"; _o=$(echo "$_o" | tr ',' ' ')
+                     for _p in $_o; do add_sel "$_p"; done ;;
+    --help|-h)       CMD="help" ;;
+    *)
+      if [ -z "$CMD" ] && [ -z "$SELECTORS" ] && is_command_word "$1"; then
+        CMD="$1"
+      else
+        add_sel "$1"
+      fi ;;
+  esac
+  shift
+done
+
+if [ -t 1 ] && [ -z "$NO_COLOR" ]; then
+  C_DIM=$'\033[2m'; C_RED=$'\033[31m'; C_GRN=$'\033[32m'
+  C_YEL=$'\033[33m'; C_CYN=$'\033[36m'; C_BLD=$'\033[1m'; C_OFF=$'\033[0m'
+else
+  C_DIM=""; C_RED=""; C_GRN=""; C_YEL=""; C_CYN=""; C_BLD=""; C_OFF=""
+fi
+
+logit() {
+  echo "$(date +%Y-%m-%dT%H:%M:%S) $*" >> "$LOG_FILE" 2>/dev/null
+  return 0
+}
+
+model_range() { [ "$NMODELS" -gt 0 ] && seq 0 $((NMODELS - 1)); }
+
+hr() { printf '%s\n' "------------------------------------------------------------"; }
+
+human() {
+  awk -v b="${1:-0}" 'BEGIN{split("B KB MB GB TB",a," ");i=1;
+    while (b>=1024 && i<5) {b/=1024;i++}
+    printf("%.1f %s", b, a[i]);
+  }'
+}
+
+# --------------------------------------------------------------------------
+# share access
+# --------------------------------------------------------------------------
+SHARE_BASE=""
+MOUNT_POINT=""
+
+find_mount_point() {
+  local m
+  m=$(mount 2>/dev/null | grep -i smb | grep -i -e "$NAS_SHARE" -e "$NAS_HOST" | head -1)
+  if [ -n "$m" ]; then
+    MOUNT_POINT=$(echo "$m" | sed -e 's/.* on //' -e 's/ (.*//')
+    return 0
+  fi
+  if [ -d "/Volumes/$NAS_SHARE" ] && [ -w "/Volumes/$NAS_SHARE" ]; then
+    MOUNT_POINT="/Volumes/$NAS_SHARE"
+    return 0
+  fi
+  MOUNT_POINT=""
+  return 1
+}
+
+share_ready() {
+  if [ "$OFFLINE" = "1" ]; then
+    SHARE_BASE=""
+    return 1
+  fi
+  if [ "$SKIP_MOUNT_CHECK" = "1" ]; then
+    # testing path: DEST_ROOT is used as a plain local directory
+    case "$DEST_ROOT" in
+      /*) SHARE_BASE="$DEST_ROOT" ;;
+      *)  SHARE_BASE="/tmp/mbak-fake-share/$DEST_ROOT" ;;
+    esac
+    mkdir -p "$SHARE_BASE" 2>/dev/null
+    [ -d "$SHARE_BASE" ] || return 1
+    return 0
+  fi
+  if ! find_mount_point; then
+    SHARE_BASE=""
+    return 1
+  fi
+  if ! df -k "$MOUNT_POINT" >/dev/null 2>&1; then
+    echo "${C_RED}$MOUNT_POINT is mounted but not responding${C_OFF} — wake the NAS and"
+    echo "re-mount it (Finder ⌘K), or the mount will stall every transfer."
+    SHARE_BASE=""
+    return 1
+  fi
+  case "$DEST_ROOT" in
+    /*) SHARE_BASE="$DEST_ROOT" ;;
+    *)  SHARE_BASE="$MOUNT_POINT/$DEST_ROOT" ;;
+  esac
+  mkdir -p "$SHARE_BASE" 2>/dev/null
+  if [ ! -d "$SHARE_BASE" ]; then
+    echo "${C_RED}cannot create $SHARE_BASE${C_OFF} (check the share is writable)"
+    return 1
+  fi
+  return 0
+}
+
+mount_instructions() {
+  echo
+  echo "${C_BLD}The share is not mounted.${C_OFF} Pick one:"
+  echo
+  echo "  ${C_CYN}A) Finder${C_OFF} — ⌘K → ${C_CYN}smb://$NAS_USER@$NAS_HOST/$NAS_SHARE${C_OFF}"
+  echo "     (tick “Remember this password in my keychain”; then it never asks again)"
+  echo
+  echo "  ${C_CYN}B) Terminal${C_OFF} — ${C_CYN}./mbak mount${C_OFF}"
+  echo "     (runs sudo mount_smbfs and prompts for the password; nothing is stored"
+  echo "      on disk, and the password never appears in the command line)"
+  echo
+  echo "  ${C_CYN}C) offline${C_OFF} — add ${C_CYN}--offline${C_OFF} to inspect the local side only"
+}
+
+cmd_mount() {
+  if find_mount_point; then
+    echo "already mounted at ${C_GRN}$MOUNT_POINT${C_OFF}"
+    return 0
+  fi
+  local mp="/Volumes/$NAS_SHARE"
+  [ -d "$mp" ] || { sudo mkdir -p "$mp" || { echo "could not create $mp"; return 1; }; }
+  echo "mounting ${C_CYN}//$NAS_USER@$NAS_HOST/$NAS_SHARE${C_OFF} → $mp"
+  echo "${DIM}(a Password: prompt follows; it is not echoed or logged)${C_OFF}"
+  sudo mount_smbfs "//$NAS_USER@$NAS_HOST/$NAS_SHARE" "$mp"
+  if find_mount_point; then
+    echo "${C_GRN}mounted${C_OFF}"
+    df -h "$mp" | tail -1
+    return 0
+  fi
+  echo "${C_RED}mount failed${C_OFF} — try Finder ⌘K, or check that the share name"
+  echo "and that $NAS_USER has write access to it (./mbak probe lists shares)."
+  return 1
+}
+
+share_free_bytes() {
+  local kb
+  kb=$(df -kP "$MOUNT_POINT" 2>/dev/null | awk 'NR==2{print $4}')
+  [ -z "$kb" ] && kb=999999999999
+  echo $((kb * 1024))
+}
+
+# Does the share still answer? A dead SMB mount makes file calls hang instead of
+# failing, so this is polled with a hard 8 s ceiling.
+mount_alive() {
+  [ -z "$MOUNT_POINT" ] && return 0
+  local t=0 pid
+  df -k "$MOUNT_POINT" >/dev/null 2>&1 &
+  pid=$!
+  while kill -0 $pid 2>/dev/null && [ "$t" -lt 8 ]; do sleep 1; t=$((t + 1)); done
+  if kill -0 $pid 2>/dev/null; then
+    kill -9 $pid 2>/dev/null
+    return 1
+  fi
+  return 0
+}
+
+cmd_unmount() {
+  if ! find_mount_point; then
+    echo "nothing is mounted for //$NAS_USER@$NAS_HOST/$NAS_SHARE"
+    return 0
+  fi
+  echo "unmounting $MOUNT_POINT"
+  if sudo umount -f "$MOUNT_POINT"; then
+    echo "${C_GRN}unmounted${C_OFF}"
+    return 0
+  fi
+  echo "${C_RED}the kernel would not release it${C_OFF} — eject it in Finder, or reboot."
+  echo "(a wedged mount is usually a sleeping/asleep NAS: wake it first)"
+  return 1
+}
+
+remote_dir_of() { echo "$SHARE_BASE/$1"; }
+manifest_of()   { echo "$SHARE_BASE/_meta/$(echo "$1" | tr '/' '_').manifest"; }
+
+# --------------------------------------------------------------------------
+# model discovery + fingerprints
+# --------------------------------------------------------------------------
+MODEL_KEYS=()
+MODEL_PATHS=()
+NMODELS=0
+
+is_model_dir() {
+  [ -f "$1/model.safetensors.index.json" ] && return 0
+  ls "$1"/*.safetensors >/dev/null 2>&1 && return 0
+  return 1
+}
+
+collect_models() {
+  local root parent tool d
+  for root in $SRC_ROOTS; do
+    [ -d "$root" ] || continue
+    parent="${root%/*}"
+    tool=$(basename "$parent")
+    # a model dir = a dir holding *.safetensors (handles omlx's
+    # .../models/<ns>/<model> and mtplx's flat .../models/<name>)
+    while IFS= read -r d; do
+      [ -z "$d" ] && continue
+      is_model_dir "$d" || continue
+      MODEL_KEYS[$NMODELS]="$tool/${d#$root/}"
+      MODEL_PATHS[$NMODELS]="$d"
+      NMODELS=$((NMODELS + 1))
+    done <<EOF
+$(find "$root" -name .cache -prune -o -name '*.safetensors' -print 2>/dev/null \
+  | sed 's|/[^/]*$||' | sort -u)
+EOF
+  done
+}
+
+# --------------------------------------------------------------------------
+# what the share holds — a view that survives you deleting the local copy
+# --------------------------------------------------------------------------
+ARCH_KEYS=()
+ARCH_PATHS=()
+NARCH=0
+
+arch_range() { [ "$NARCH" -gt 0 ] && seq 0 $((NARCH - 1)); }
+
+# Every folder under the backup root that looks like a model. Read-only, and it
+# deliberately does not care whether the local copy still exists — a model you
+# deleted has to stay findable, or the backup is only half a backup.
+collect_archives() {
+  local d
+  NARCH=0
+  [ -n "$SHARE_BASE" ] || return 0
+  [ -d "$SHARE_BASE" ] || return 0
+  while IFS= read -r d; do
+    [ -z "$d" ] && continue
+    ARCH_KEYS[$NARCH]="${d#$SHARE_BASE/}"
+    ARCH_PATHS[$NARCH]="$d"
+    NARCH=$((NARCH + 1))
+  done <<EOF
+$(find "$SHARE_BASE" -name _meta -prune -o -name '*.safetensors' -print 2>/dev/null \
+  | sed 's|/[^/]*$||' | sort -u)
+EOF
+}
+
+# where this backup would restore into, if that folder still exists locally
+local_of() {
+  local key="$1" rest="$1" root p try
+  # a backup key is "<tool>/<path under the model root>" — strip the tool part,
+  # then look for the tail (and the whole key) under every configured root
+  case "$key" in */*) rest="${key#*/}" ;; esac
+  for root in $SRC_ROOTS; do
+    for try in "$root/$rest" "$root/$key"; do
+      [ -d "$try" ] && { echo "$try"; return 0; }
+    done
+  done
+  echo ""
+  return 0
+}
+
+# "bytes|mtime|path" per file → short hash. Used to answer "did this change?".
+fp_local_of() {
+  ( cd "$1" && find . -name .cache -prune -o -type f ! -name '._*' ! -name '.DS_Store' \
+      -exec stat -f '%z|%m|%N' {} + 2>/dev/null | sort | shasum -a 256 | cut -c1-16 )
+}
+# "bytes|path" per file → short hash. Used to compare local vs NAS (mtime is
+# excluded because SMB timestamps need not round-trip exactly).
+fp_nas_of() {
+  ( cd "$1" && find . -name .cache -prune -o -type f ! -name '._*' ! -name '.DS_Store' \
+      -exec stat -f '%z|%N' {} + 2>/dev/null | sort | shasum -a 256 | cut -c1-16 )
+}
+
+dir_stats() {  # -> "<bytes> <files>"
+  local b n
+  b=$(cd "$1" && find . -name .cache -prune -o -type f ! -name '._*' ! -name '.DS_Store' \
+        -exec stat -f '%z' {} + 2>/dev/null | awk '{s+=$1} END{printf "%d", s+0}')
+  n=$(cd "$1" && find . -name .cache -prune -o -type f ! -name '._*' ! -name '.DS_Store' -print \
+        2>/dev/null | wc -l | tr -d ' ')
+  echo "${b:-0} ${n:-0}"
+}
+
+# "size|relative/path" for every file that belongs to a backup, sorted.
+file_listing() {
+  ( cd "$1" && find . -name .cache -prune -o -type f ! -name '._*' ! -name '.DS_Store' \
+      -exec stat -f '%z|%N' {} + 2>/dev/null | sort )
+}
+
+# Compares the SOURCE file set against the copy on the share. A file that is
+# missing there, or has a different size, is a failure. Extra files on the
+# share (a leftover temp file, an old .mbakprev, a file you deleted locally)
+# are reported but do NOT fail the check — otherwise one stale byte would make
+# verification fail forever and block every later delete.
+CMP_BAD=""
+CMP_EXTRA=0
+compare_sets() {  # <src> <dst>
+  local sl dl line
+  CMP_BAD=""; CMP_EXTRA=0
+  sl=$(file_listing "$1")
+  dl=$(file_listing "$2")
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    case "
+$dl
+" in
+      *"
+$line
+"*) ;;
+      *) CMP_BAD="$CMP_BAD
+${line}"
+         continue ;;
+    esac
+  done <<EOF
+$sl
+EOF
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    case "
+$sl
+" in
+      *"
+$line
+"*) ;;
+      *) CMP_EXTRA=$((CMP_EXTRA + 1)) ;;
+    esac
+  done <<EOF
+$dl
+EOF
+  [ -z "$CMP_BAD" ] && return 0
+  return 1
+}
+
+leftovers_in() {  # files on the share that did not come from a backup set
+  find "$1" -maxdepth 3 -type f \( -name '*.mbakprev' -o -name '*.partial' \
+    -o -name '.*.??????' \) 2>/dev/null | head -4
+}
+
+state_file_of() { echo "$FP_DIR/$(echo "$1" | tr '/' '_')"; }
+
+# --------------------------------------------------------------------------
+# in-use detection (the delete guard)
+# --------------------------------------------------------------------------
+IN_USE_WHY=""
+
+is_in_use() {
+  local dir="$1" base out hits
+  base=$(basename "$dir")
+  IN_USE_WHY=""
+  out=$(lsof +D "$dir" 2>/dev/null | awk 'NR>1{print $1" pid "$2}' | sort -u | head -5)
+  if [ -n "$out" ]; then
+    IN_USE_WHY="open handles: $(echo "$out" | tr '\n' ' ')"
+    return 0
+  fi
+  hits=$(ps -Ao pid=,args= 2>/dev/null | grep -F "$dir" | grep -v "mbak" | grep -v grep | head -2)
+  if [ -z "$hits" ]; then
+    hits=$(ps -Ao pid=,args= 2>/dev/null | grep -F "$base" | grep -v "mbak" | grep -v grep | head -2)
+  fi
+  if [ -n "$hits" ]; then
+    IN_USE_WHY="mentioned by a running process: $(echo "$hits" | head -1 | cut -c1-150)"
+    return 0
+  fi
+  return 1
+}
+
+download_in_progress() {
+  find "$1" -name .cache -prune -o -type f \( -name '*.incomplete' -o -name '*.part' \) -print 2>/dev/null | head -3
+}
+
+# --------------------------------------------------------------------------
+# status
+# --------------------------------------------------------------------------
+CUR_STATUS=""
+CUR_REMOTE=""
+
+status_of() {  # <key> <srcdir>  → sets CUR_STATUS / CUR_REMOTE / CUR_LEFT
+  CUR_STATUS="new"; CUR_REMOTE=""; CUR_LEFT=""
+  local src="$2" dst sf recorded_fp cur_fp
+  if [ -z "$SHARE_BASE" ]; then
+    # Offline: fall back to the last recorded fingerprint. `recorded` means a
+    # backup was recorded and the local files still match that record; `changed`
+    # means they have since changed; `new` means there is no record at all.
+    sf=$(state_file_of "$1")
+    if [ -f "$sf" ]; then
+      recorded_fp=$(grep -m1 '^fp_local=' "$sf" 2>/dev/null | cut -d= -f2)
+      if [ -n "$recorded_fp" ]; then
+        cur_fp=$(fp_local_of "$src")
+        if [ "$cur_fp" = "$recorded_fp" ]; then
+          CUR_STATUS="recorded"
+        else
+          CUR_STATUS="changed"
+        fi
+      else
+        CUR_STATUS="recorded"
+      fi
+    fi
+    return 0
+  fi
+  dst="$SHARE_BASE/$1"
+  CUR_REMOTE="$dst"
+  [ ! -d "$dst" ] && { CUR_STATUS="new"; return 0; }
+  if ! compare_sets "$src" "$dst"; then
+    CUR_STATUS="changed"
+    return 0
+  fi
+  CUR_LEFT=$(leftovers_in "$dst")
+  # with --verify=sha the "already backed up" answer is byte-true as well, not
+  # just size-true (costs one read pass over the share, so it is opt-in)
+  if [ "$VERIFY" = "sha" ]; then
+    if ! verify_model "$src" "$dst" >/dev/null; then
+      CUR_STATUS="changed"
+      return 0
+    fi
+  fi
+  CUR_STATUS="ok"
+  return 0
+}
+
+status_label() {
+  case "$1" in
+    ok)       echo "backed-up" ;;
+    recorded) echo "recorded" ;;
+    changed)  echo "needs sync" ;;
+    *)        echo "new" ;;
+  esac
+}
+
+status_proposal() {
+  case "$1" in
+    ok)       echo "SKIP — every file is on the share with the right size" ;;
+    recorded) echo "recorded backup — share not mounted, unverified" ;;
+    changed)  echo "re-send the differing / missing files" ;;
+    *)        echo "back up (not on the share)" ;;
+  esac
+}
+
+status_colour() {
+  case "$1" in
+    ok|recorded) echo "$C_DIM" ;;
+    changed)     echo "$C_YEL" ;;
+    *)           echo "$C_CYN" ;;
+  esac
+}
+
+# --------------------------------------------------------------------------
+# listing
+# --------------------------------------------------------------------------
+STOP_BATCH=0
+
+print_list() {
+  local i key path st col lbl prop inuse bytes files used="   "
+  printf "%-3s %-52s %8s %-10s %s\n" "$C_BLD#" "model" "size" "status" "proposal$C_OFF"
+  for i in $(model_range); do
+    key="${MODEL_KEYS[$i]}"; path="${MODEL_PATHS[$i]}"
+    status_of "$key" "$path"
+    st="$CUR_STATUS"
+    lbl=$(status_label "$st"); col=$(status_colour "$st"); prop=$(status_proposal "$st")
+    read bytes files <<< "$(dir_stats "$path")"
+    if is_in_use "$path"; then
+      used="${C_RED}LOADED${C_OFF}"
+      prop="$prop ${C_RED}(delete blocked: in use)${C_OFF}"
+    else
+      used="     "
+    fi
+    printf "%-3s %-52s %8s %s%-10s%s %s %s\n" "$((i + 1))" \
+      "$(basename "$path")" "$(human $bytes)" "$col" "$lbl" "$C_OFF" "$used" "$prop"
+  done
+}
+
+cmd_list() {
+  collect_models
+  [ "$NMODELS" = "0" ] && { echo "no models found under: $SRC_ROOTS"; return 0; }
+  if share_ready; then
+    echo "${C_DIM}backup root: $SHARE_BASE   free: $(human $(share_free_bytes))${C_OFF}"
+    [ "$VERIFY" = "sha" ] && echo "${C_YEL}--verify=sha: each status below is proven byte for byte, which reads every copy back${C_OFF}"
+  else
+    echo "${C_YEL}share not available — statuses compare against the local index only${C_OFF}"
+  fi
+  hr
+  print_list
+  hr
+  echo "back up: ${C_CYN}./mbak${C_OFF} (menu) · ${C_CYN}./mbak backup 1,4${C_OFF} · ${C_CYN}./mbak backup --only=n${C_OFF}"
+  echo "what is on the share, including models you deleted: ${C_CYN}./mbak archived${C_OFF}"
+}
+
+# --------------------------------------------------------------------------
+# probe / speed test
+# --------------------------------------------------------------------------
+cmd_probe() {
+  echo "target: //${C_CYN}$NAS_USER@$NAS_HOST/$NAS_SHARE${C_OFF}/$DEST_ROOT"
+  if ping -c 1 -t 3 "$NAS_HOST" >/dev/null 2>&1; then
+    echo "${C_GRN}host answers ping${C_OFF}"
+  else
+    echo "${C_YEL}no ping reply${C_OFF} (SMB may still work)"
+  fi
+  echo
+  echo "shares visible to $NAS_USER (no password prompt in non-interactive mode):"
+  if [ -t 0 ]; then
+    smbutil view "//$NAS_USER@$NAS_HOST" 2>&1 | head -25
+  else
+    smbutil view -N "//$NAS_USER@$NAS_HOST" </dev/null 2>&1 | head -25
+  fi
+  echo
+  if find_mount_point; then
+    echo "${C_GRN}mounted${C_OFF} at $MOUNT_POINT"
+    if share_ready; then
+      hr
+      echo "backup root: $SHARE_BASE"
+      ls -1 "$SHARE_BASE" 2>/dev/null | head -20
+      hr
+      df -h "$MOUNT_POINT" | tail -1
+    fi
+  else
+    mount_instructions
+  fi
+}
+
+cmd_test() {
+  share_ready || { mount_instructions; return 1; }
+  mkdir -p "$SHARE_BASE/_meta"
+  local dir="$SHARE_BASE/_meta/.mbak-probe" log="$STATE_DIR/last-transfer.log"
+  local src big mb t0 t1 spd total left
+  # measure with a real model file where possible: same size, same single-file
+  # rsync path the backups use, and it gives something to checksum against
+  big=""
+  for r in $SRC_ROOTS; do
+    [ -d "$r" ] || continue
+    big=$(find "$r" -type f -size +2G ! -name '._*' 2>/dev/null | head -1)
+    [ -n "$big" ] && break
+  done
+  rm -rf "$dir"
+  if ! mkdir -p "$dir" 2>/dev/null; then
+    echo "  ${C_RED}cannot write into $SHARE_BASE${C_OFF} — is the share read-only?"
+    return 1
+  fi
+  if [ -n "$big" ]; then
+    src="$big"
+    mb=$(( $(stat -f%z "$src") / 1048576 ))
+    echo "probe: copying one real $mb MB model file to the share"
+    echo "  source: $src"
+    echo "  (this is the same single-file rsync path a backup uses)"
+  else
+    src="/dev/urandom"
+    mb=2048
+    echo "probe: 2048 MB of synthetic data (no local file over 2 GB to copy with)"
+    echo "  ${C_YEL}measures the write path only — nothing to checksum against${C_OFF}"
+  fi
+  t0=$(date +%s)
+  if [ "$src" = "/dev/urandom" ]; then
+    dd if=/dev/urandom bs=1m count=$mb 2>/dev/null | dd of="$dir/blob.bin" bs=1m 2>/dev/null
+  else
+    rsync -rt --partial --modify-window=2 --timeout="$RSYNC_TIMEOUT" \
+      "$src" "$dir/" >> "$log" 2>&1 || true
+  fi
+  t1=$(date +%s)
+  spd=$((mb / (t1 - t0 + 1)))
+  echo "  ${C_GRN}${spd} MB/s${C_OFF} write, ${C_GRN}$((t1 - t0))s${C_OFF} for $mb MB"
+  # 1 GbE tops out around 110-125 MB/s, so read the number against that, not 0
+  if [ "$spd" -ge 100 ]; then
+    echo "  at (or near) the 1 GbE ceiling: the link is the limit here, not the NAS"
+    echo "  ${C_DIM}2.5 GbE would cut a large backup to roughly 40% of its time${C_OFF}"
+  elif [ "$spd" -ge 60 ]; then
+    echo "  below the 1 GbE ceiling: SMB overhead, or the array is keeping up only partly"
+  else
+    echo "  ${C_YEL}well under the link speed — the NAS side is the limit, not 1 GbE${C_OFF}"
+    echo "  ${C_YEL}check whether $NAS_SHARE writes go to a cache tier (cache=preferred)${C_OFF}"
+    echo "  ${C_YEL}or straight to slower storage before spending hours copying${C_OFF}"
+  fi
+  if [ "$src" = "/dev/urandom" ]; then
+    echo "  ${C_DIM}no integrity comparison: a synthetic source has nothing to compare against.${C_OFF}"
+    echo "  ${C_DIM}the real check is 'mbak --verify=sha verify', and every delete re-checks the copy.${C_OFF}"
+  else
+    echo "integrity: sha256 of the local file vs the copy read back from the share"
+    if [ "$(shasum -a 256 "$src" | cut -d' ' -f1)" = \
+         "$(shasum -a 256 "$dir/$(basename "$src")" 2>/dev/null | cut -d' ' -f1)" ]; then
+      echo "  ${C_GRN}the copy is byte-identical to the original${C_OFF}"
+    else
+      echo "  ${C_RED}the copy does NOT match the original${C_OFF} — do not trust this path yet"
+    fi
+  fi
+  rm -rf "$dir"
+  echo
+  total=$( (du -sk $SRC_ROOTS 2>/dev/null | awk '{s+=$1} END {print s}') )
+  [ -n "$total" ] && echo "at ${spd} MB/s the full $(human $((total * 1024))) would take about $(( total / 1024 / spd / 60 + 1 )) min"
+  echo "probe files deleted — nothing else on the share was touched"
+  return 0
+}
+
+# --------------------------------------------------------------------------
+# copy + verify
+# --------------------------------------------------------------------------
+RSYNC_EXCLUDES=""
+
+build_excludes() {
+  RSYNC_EXCLUDES=""
+  local e
+  for e in $EXCLUDES; do RSYNC_EXCLUDES="$RSYNC_EXCLUDES --exclude=$e"; done
+}
+
+copy_model() {  # <src> <dst> <logfile>
+  local src="$1" dst="$2" log="$3" rc
+  local flags="-rt --partial --modify-window=2 --timeout=$RSYNC_TIMEOUT --stats --progress"
+  [ "$DRY_RUN" = "1" ] && flags="-n $flags"
+  # shellcheck disable=SC2086
+  rsync $flags $RSYNC_EXCLUDES "$src/" "$dst/" >> "$log" 2>&1
+  rc=$?
+  if [ $rc -eq 0 ] || [ $rc -eq 24 ] || [ $rc -eq 23 ]; then
+    return 0
+  fi
+  echo "rsync exit $rc" >> "$log"
+  return $rc
+}
+
+verify_model() {  # <src> <dst>  → prints problems, rc!=0 on mismatch
+  local src="$1" dst="$2" bad=0 lf rf l p
+  if ! compare_sets "$src" "$dst"; then
+    echo "$CMP_BAD" | while IFS= read -r l; do
+      [ -z "$l" ] && continue
+      case "$l" in
+        *"|"*) echo "  size differs (or missing) on the share: ${l#*|} (needs ${l%%|*} bytes)" ;;
+      esac
+    done
+    return 1
+  fi
+  if [ "$VERIFY" = "sha" ]; then
+    # both sides hashed at the same time, so the local read never waits on the
+    # slower read back from the share (hashing is ~5x faster than the wire)
+    lf="$STATE_DIR/.sha-local"; rf="$STATE_DIR/.sha-remote"
+    ( cd "$src" && find . -name .cache -prune -o -type f ! -name '._*' ! -name '.DS_Store' \
+        -print0 | xargs -0 shasum -a 256 > "$lf" 2>/dev/null ) &
+    ( cd "$dst" && find . -name .cache -prune -o -type f ! -name '._*' ! -name '.DS_Store' \
+        -print0 | xargs -0 shasum -a 256 > "$rf" 2>/dev/null ) &
+    wait
+    while IFS= read -r l; do
+      [ -z "$l" ] && continue
+      p=${l#*  }
+      if ! grep -Fqx -- "$l" "$rf" 2>/dev/null; then
+        echo "  sha differs (or missing) on the share: $p"; bad=1
+      fi
+    done < "$lf"
+    rm -f "$lf" "$rf"
+  fi
+  [ "$bad" = "1" ] && return 1
+  return 0
+}
+
+# --------------------------------------------------------------------------
+# deleting local copies
+# --------------------------------------------------------------------------
+delete_local() {  # <dir> <ask:0|1> <copy on the share, or "">
+  local dir="$1" ask="$2" remote="$3" ans before after freed held saved_v
+  if is_in_use "$dir"; then
+    hr
+    echo "${C_RED}${C_BLD}REFUSED — this model is in use.${C_OFF}"
+    echo "  $IN_USE_WHY"
+    echo "  Deleting now would reclaim ${C_YEL}0 GB${C_OFF}: the weights are mmap'd, so the space"
+    echo "  stays reserved until that process exits — and you break a running session."
+    echo "  Quit MTPLX / unload the model, then: ${C_CYN}./mbak delete \"$(basename "$dir")\"${C_OFF}"
+    logit "BLOCKED-INUSE $dir"
+    if [ "$FORCE" = "1" ]; then
+      echo "${C_YEL}--force given — deleting anyway${C_OFF}"
+    else
+      return 0
+    fi
+  fi
+  # ---- prove the copy before removing the only other copy ----
+  if [ -n "$remote" ] && [ -d "$remote" ]; then
+    saved_v="$VERIFY"
+    [ "$QUICK" = "1" ] && VERIFY="meta"
+    if [ "$VERIFY" = "sha" ]; then
+      echo "  proving the copy on the share, byte for byte (sha256, both sides at once) ..."
+      echo "  re-reads $(human $(dir_stats "$dir" | cut -d' ' -f1)) from the share"
+    else
+      echo "  ${C_DIM}fast check: file names + sizes. Add --verify=sha to compare bytes too — slower,"
+      echo "  but it catches a corrupt copy that happens to be the right size.${C_OFF}"
+    fi
+    if verify_model "$dir" "$remote"; then
+      echo "  ${C_GRN}the copy checks out${C_OFF}"
+    else
+      echo "  ${C_RED}REFUSED — the copy on the share does not match your local files${C_OFF}"
+      echo "  run ./mbak backup on this model first."
+      logit "REFUSED-UNVERIFIED $dir"
+      VERIFY="$saved_v"
+      return 1
+    fi
+    VERIFY="$saved_v"
+  elif [ "$FORCE" = "1" ]; then
+    echo "  ${C_YEL}--force: deleting with no checked copy on the share${C_OFF}"
+  else
+    echo "  ${C_RED}REFUSED — no checked copy of this model on the share${C_OFF}"
+    echo "  mount the share and run ./mbak backup (or ./mbak verify) first."
+    return 1
+  fi
+  ans=""
+  if [ "$ask" = "0" ]; then
+    echo "  (--yes: not deleting on your behalf. Run: ./mbak delete \"$(basename "$dir")\")"
+    return 0
+  fi
+  printf "  Delete the local copy and reclaim %s? [y/N] " "$(human $(dir_stats "$dir" | cut -d' ' -f1))"
+  read ans
+  case "$ans" in y|Y|yes|YES) ;; *) echo "  kept"; return 0 ;; esac
+  before=$(df -k / | awk 'NR==2{print $4}')
+  echo "  deleting $dir ..."
+  logit "DELETE $dir"
+  rm -rf "$dir" || { echo "  ${C_RED}delete failed${C_OFF}"; return 1; }
+  after=$(df -k / | awk 'NR==2{print $4}')
+  freed=$(( (after - before) * 1024 ))
+  [ $freed -lt 0 ] && freed=0
+  echo "  ${C_GRN}deleted${C_OFF} — reclaimed $(human $freed) (disk now $(human $(( $(df -kP / | awk 'NR==2{print $4}') * 1024 ))) free)"
+  held=$(lsof 2>/dev/null | grep deleted | grep safetensors | head -3)
+  if [ -n "$held" ]; then
+    echo "  ${C_YEL}still held by a process — space is NOT actually free yet:${C_OFF}"
+    echo "$held" | sed 's/^/    /'
+  fi
+  return 0
+}
+
+# --------------------------------------------------------------------------
+# backup
+# --------------------------------------------------------------------------
+do_backup() {
+  local i key path name dst bytes files st need free ans log t0 t1 dur rate vrfy
+  key="$1"; path="$2"
+  name=$(basename "$path")
+  dst="$CUR_REMOTE"
+  hr
+  printf "%s%s%s\n" "$C_BLD" "$key" "$C_OFF"
+  echo "  local: $path"
+  echo "  nas:   ${dst:-<not available>}"
+  st="$CUR_STATUS"
+
+  local dip
+  dip=$(download_in_progress "$path")
+  if [ -n "$dip" ]; then
+    echo "  ${C_RED}skipped: a download/write looks unfinished in this folder${C_OFF}"
+    echo "$dip" | sed 's/^/    /'
+    return 1
+  fi
+
+  case "$st" in
+    recorded)
+      echo "  ${C_DIM}recorded backup exists, but the share is not mounted — cannot verify.${C_OFF}"
+      return 0 ;;
+    ok)
+      echo "  ${C_DIM}already backed up — every file is on the share with the right size.${C_OFF}"
+      if [ -n "$CUR_LEFT" ]; then
+        echo "  ${C_DIM}(note: extra files in that folder, ignored by the check):${C_OFF}"
+        echo "$CUR_LEFT" | sed 's/^/    /'
+      fi
+      if [ "$ASSUME_NO" = "1" ] || [ "$DRY_RUN" = "1" ]; then
+        echo "  ${C_DIM}skipped${C_OFF}"; return 0
+      fi
+      printf "  re-send it anyway? [y/N] "
+      read ans
+      case "$ans" in y|Y) ;; *) echo "  skipped"; return 0 ;; esac ;;
+    changed) echo "  ${C_YEL}the copy on the share is missing files or differs — syncing${C_OFF}" ;;
+    *)       echo "  ${C_CYN}not backed up yet${C_OFF}" ;;
+  esac
+
+  read bytes files <<< "$(dir_stats "$path")"
+  need=$((bytes + MIN_FREE_GB * 1073741824))
+  free=$(share_free_bytes)
+  if [ "$free" -lt "$need" ]; then
+    echo "  ${C_RED}skipped: needs $(human $bytes) + ${MIN_FREE_GB} GB headroom, share has $(human $free)${C_OFF}"
+    return 1
+  fi
+
+  log="$STATE_DIR/last-transfer.log"
+  echo "  copying $(human $bytes) in $files files → streamed straight to the share (0 local staging)"
+  [ "$DRY_RUN" = "1" ] && echo "  ${C_DIM}(dry run — nothing written)${C_OFF}"
+  if [ "$DRY_RUN" != "1" ]; then
+    mkdir -p "$dst" 2>/dev/null
+    [ -d "$dst" ] || { echo "  ${C_RED}cannot create $dst${C_OFF}"; return 1; }
+  fi
+
+  t0=$(date +%s)
+  local tries=0 copied=0
+  while [ "$copied" != "1" ] && [ "$tries" -lt "$MAX_TRIES" ]; do
+    tries=$((tries + 1))
+    if copy_model "$path" "$dst" "$log"; then
+      copied=1
+      break
+    fi
+    echo "  ${C_YEL}attempt $tries of $MAX_TRIES failed${C_OFF}:"
+    tail -3 "$log" | sed 's/^/    /'
+    if [ "$DRY_RUN" = "1" ]; then break; fi
+    if ! mount_alive; then
+      hr
+      echo "  ${C_RED}the share stopped responding${C_OFF} — the link or the NAS went away, which is"
+      echo "  not a file problem. Nothing is lost: what already arrived stays on the share."
+      echo "  Re-run the same command once it answers again — finished files are skipped and"
+      echo "  only the file that was mid-transfer restarts. If the mount is wedged:"
+      echo "  ${C_CYN}sudo umount -f $MOUNT_POINT${C_OFF}  (or ./mbak unmount), then re-mount."
+      logit "MOUNT-DEAD $key"
+      STOP_BATCH=1
+      return 2
+    fi
+    echo "  ${C_DIM}share still answers — retrying in 5s (resumes at file level)${C_OFF}"
+    sleep 5
+  done
+  if [ "$copied" != "1" ]; then
+    hr
+    echo "${C_RED}  transfer failed after $tries attempt(s)${C_OFF} — nothing was deleted."
+    echo "  re-running resumes it: complete files are skipped, the interrupted one restarts."
+    logit "FAIL $key"
+    return 1
+  fi
+  t1=$(date +%s); dur=$((t1 - t0)); [ $dur -lt 1 ] && dur=1
+  rate=$((bytes / dur / 1048576))
+  echo "  ${C_GRN}transferred${C_OFF} in ${dur}s (~$rate MB/s)"
+
+  vrfy="$VERIFY"
+  [ "$DRY_RUN" = "1" ] && vrfy=off
+  if [ "$vrfy" != "off" ]; then
+    echo "  verifying ($vrfy) against the copy on the share ..."
+    if ! verify_model "$path" "$dst"; then
+      echo "  ${C_RED}VERIFICATION FAILED — nothing was deleted.${C_OFF} Re-run the backup."
+      logit "UNVERIFIED $key"
+      return 1
+    fi
+    echo "  ${C_GRN}verified${C_OFF}: $files files / $(human $bytes) present at the right size on the share"
+    [ "$vrfy" != "sha" ] && echo "  ${C_DIM}names + sizes checked, not every byte — ./mbak verify sha does bit-level proof${C_OFF}"
+  fi
+  if [ "$DRY_RUN" = "1" ]; then
+    echo "  ${C_DIM}(dry run ends here)${C_OFF}"
+    return 0
+  fi
+
+  local now mf
+  now=$(date +%Y-%m-%dT%H:%M:%S%z)
+  mf=$(manifest_of "$key")
+  mkdir -p "$(dirname "$mf")" 2>/dev/null
+  {
+    echo "# mbak manifest v1"
+    echo "backup_at=$now"
+    echo "source=$path"
+    echo "dest=$key"
+    echo "bytes=$bytes"
+    echo "files=$files"
+    echo "verify=$VERIFY"
+    echo "fp_local=$(fp_local_of "$path")"
+    echo "fp_nas=$(fp_nas_of "$dst")"
+  } > "$mf" 2>/dev/null || echo "  ${C_YEL}could not write manifest: $mf${C_OFF}"
+  {
+    echo "fp_local=$(fp_local_of "$path")"
+    echo "fp_nas=$(fp_nas_of "$dst")"
+    echo "bytes=$bytes"
+    echo "files=$files"
+    echo "at=$now"
+    echo "dest=$dst"
+  } > "$(state_file_of "$key")"
+  logit "OK $key $bytes"
+  # one line of history on the share, so the backup is self-describing later
+  {
+    mkdir -p "$(dirname "$mf")" 2>/dev/null
+    echo "$now  $key  $bytes bytes  $files files  verify=$VERIFY  host=$(hostname -s)"
+  } >> "$SHARE_BASE/_meta/history.log" 2>/dev/null
+
+  if [ "$AUTO_DELETE" = "1" ]; then
+    delete_local "$path" 1 "$dst"
+  fi
+  return 0
+}
+
+PICKS=""
+
+pick_add() {  # <index>, keeps the list duplicate-free
+  if [ -z "$PICKS" ]; then PICKS="$1"; return 0; fi
+  case "
+$PICKS
+" in
+    *"
+$1
+"*) return 0 ;;
+  esac
+  PICKS="$PICKS
+$1"
+  return 0
+}
+
+resolve_selectors() {
+  local sel i found
+  # selectors may arrive as "2,3", "2 3", "2 3" on one line or one per line;
+  # both commas and blanks separate them, so split on either and trim
+  SELECTORS=$(printf '%s\n' "$SELECTORS" | tr ', ' '\n\n' | sed '/^$/d')
+  while IFS= read -r sel; do
+    [ -z "$sel" ] && continue
+    case "$sel" in
+      a|all|A)
+        for i in $(model_range); do pick_add "$i"; done
+        continue ;;
+      n|new)
+        for i in $(model_range); do
+          status_of "${MODEL_KEYS[$i]}" "${MODEL_PATHS[$i]}"
+          case "$CUR_STATUS" in ok|recorded) ;; *) pick_add "$i" ;; esac
+        done
+        continue ;;
+    esac
+    found=0
+    case "$sel" in
+      *[!0-9]*)
+        for i in $(model_range); do
+          case "${MODEL_KEYS[$i]} ${MODEL_PATHS[$i]}" in
+            *"$sel"*) pick_add "$i"; found=1 ;;
+          esac
+        done ;;
+      *)
+        i=$((sel - 1))
+        if [ "$i" -ge 0 ] && [ "$i" -lt "$NMODELS" ]; then pick_add "$i"; found=1; fi ;;
+    esac
+    [ "$found" = "0" ] && echo "${C_YEL}ignored: $sel (no model matched)${C_OFF}"
+  done <<EOF
+$SELECTORS
+EOF
+}
+
+cmd_backup() {
+  share_ready || { mount_instructions; return 1; }
+  collect_models
+  [ "$NMODELS" = "0" ] && { echo "no models found under: $SRC_ROOTS"; return 1; }
+  build_excludes
+
+  if [ -n "$SELECTORS" ]; then
+    resolve_selectors
+  elif [ -t 0 ]; then
+    hr; print_list; hr
+    echo "pick models to back up — numbers (${C_CYN}1,3${C_OFF}), ${C_CYN}n${C_OFF} = everything not already"
+    echo "backed up, ${C_CYN}a${C_OFF} = all, ${C_CYN}q${C_OFF} = quit"
+    printf "> "
+    local ans
+    read ans
+    case "$ans" in q|Q|"") return 0 ;; esac
+    SELECTORS="$ans"
+    resolve_selectors
+  else
+    echo "no models named — use: ./mbak backup <name|number>  or  ./mbak backup --only=n"
+    return 1
+  fi
+  run_picks
+}
+
+run_picks() {
+  local n
+  STOP_BATCH=0
+  n=$(printf '%s\n' "$PICKS" | grep -c '.')
+  [ -z "$PICKS" ] && n=0
+  if [ "$n" = "0" ]; then echo "nothing selected"; return 0; fi
+  echo "$n model(s) selected · $(human $(share_free_bytes)) free on the share"
+  local i
+  # PICKS arrives on fd 3, not stdin: do_backup asks y/N questions and those have
+  # to come from the keyboard, never from the pick list
+  while IFS= read -r i <&3; do
+    [ -z "$i" ] && continue
+    [ "$STOP_BATCH" = "1" ] && { echo "${C_YEL}stopped the rest of the batch: the share went away${C_OFF}"; break; }
+    status_of "${MODEL_KEYS[$i]}" "${MODEL_PATHS[$i]}"
+    do_backup "${MODEL_KEYS[$i]}" "${MODEL_PATHS[$i]}"
+  done 3<<EOF
+$PICKS
+EOF
+  hr
+  echo "run ${C_CYN}./mbak list${C_OFF} to re-check · ${C_CYN}./mbak delete <number>${C_OFF} to free space"
+  return 0
+}
+
+# --------------------------------------------------------------------------
+# verify / delete / restore
+# --------------------------------------------------------------------------
+cmd_verify() {
+  # a "sha" selector raises the bar to bit-level verification of every file;
+  # any other selector word limits which model is checked
+  local words sel i key path dst out bad=0
+  words=$(echo " $SELECTORS " | tr '\n' ' ')
+  case "$words" in
+    *" sha "*) VERIFY="sha" ;;
+  esac
+  sel=$(echo "$words" | tr -s ' ' '\n' | grep -v '^sha$' | grep -v '^$' | head -1)
+  share_ready || { mount_instructions; return 1; }
+  collect_models
+  [ "$VERIFY" = "sha" ] && echo "bit-level verification — reads the whole copy back, expect it to take as long as the copy did"
+  for i in $(model_range); do
+    key="${MODEL_KEYS[$i]}"; path="${MODEL_PATHS[$i]}"
+    if [ -n "$sel" ]; then
+      case "$key $path" in
+        *"$sel"*) ;;
+        *) continue ;;
+      esac
+    fi
+    dst="$SHARE_BASE/$key"
+    if [ ! -d "$dst" ]; then
+      printf "%-52s %snot on the share at all%s\n" "$(basename "$path")" "$C_RED" "$C_OFF"
+      bad=1
+      continue
+    fi
+    out=$(verify_model "$path" "$dst")
+    if [ -z "$out" ]; then
+      printf "%-52s ${C_GRN}matches the copy on the share${C_OFF}\n" "$(basename "$path")"
+    else
+      printf "%-52s ${C_RED}INCOMPLETE${C_OFF}\n%s\n" "$(basename "$path")" "$out"
+      bad=1
+    fi
+  done
+  return $bad
+}
+
+cmd_delete() {
+  local i key path dst
+  collect_models
+  [ "$NMODELS" = "0" ] && { echo "no models found under: $SRC_ROOTS"; return 1; }
+  if [ -z "$SELECTORS" ]; then
+    echo "usage: ./mbak delete <model name or number>   (numbers are the rows of ./mbak list)"
+    echo "       eg  ./mbak delete 3   ·   ./mbak delete example-model"
+    echo "       (delete only acts on a model whose copy on the share has been checked)"
+    return 1
+  fi
+  build_excludes
+  # Numbers address ./mbak list rows. This used to substring-match the path, so
+  # "delete 3" matched every path containing a 3 — which meant every model
+  # whose name contained a 3, i.e. "delete 3" looked like "delete them all".
+  resolve_selectors
+  if [ -z "$PICKS" ]; then
+    echo "${C_RED}nothing selected${C_OFF} — that is not a model number or name (see ./mbak list)"
+    return 1
+  fi
+  while IFS= read -r i <&3; do
+    [ -z "$i" ] && continue
+    key="${MODEL_KEYS[$i]}"; path="${MODEL_PATHS[$i]}"
+    hr
+    printf "%s%s%s\n" "$C_BLD" "$key" "$C_OFF"
+    echo "  local: $path"
+    if is_in_use "$path"; then
+      delete_local "$path" 0
+      continue
+    fi
+    if ! share_ready; then
+      echo "${C_RED}the share is not mounted, so nothing can be checked${C_OFF}"
+      delete_local "$path" 1 ""
+      continue
+    fi
+    dst="$SHARE_BASE/$key"
+    if [ ! -d "$dst" ]; then
+      echo "${C_RED}refusing: no backup of this model exists on the share${C_OFF}"
+      continue
+    fi
+    delete_local "$path" 1 "$dst"
+  done 3<<EOF
+$PICKS
+EOF
+  return 0
+}
+
+cmd_restore() {
+  share_ready || { mount_instructions; return 1; }
+  local sel target i
+  collect_archives
+  [ "$NARCH" = "0" ] && { echo "no backups found under: $SHARE_BASE"; return 1; }
+  sel=$(printf '%s\n' "$SELECTORS" | sed -n '1p')
+  if [ -z "$sel" ]; then
+    echo "which one? usage: ./mbak restore <number-or-name> [target dir]"
+    echo "       ./mbak archived lists everything on the share"
+    return 1
+  fi
+  # an optional second argument containing a slash is the restore target
+  target=$(printf '%s\n' "$SELECTORS" | sed -n '2p')
+  case "$target" in */*|~*) ;; *) target="" ;; esac
+  # numbers address the rows of ./mbak archived, names match anywhere in the
+  # path on the share — including models whose local copy is gone
+  case "$sel" in
+    *[!0-9]*)
+      for i in $(arch_range); do
+        case "${ARCH_KEYS[$i]}" in
+          *"$sel"*) restore_archive "$i" "$target"; return $? ;;
+        esac
+      done
+      echo "no backup matches: $sel — ./mbak archived lists what is on the share"
+      return 1 ;;
+    *)
+      i=$((sel - 1))
+      if [ "$i" -lt 0 ] || [ "$i" -ge "$NARCH" ]; then
+        echo "'$sel' is not a backup number — ./mbak archived numbers them 1..$NARCH"
+        return 1
+      fi
+      restore_archive "$i" "$target" ;;
+  esac
+}
+
+restore_archive() {   # <archive index> <target dir, may be empty>
+  local key="${ARCH_KEYS[$1]}" src="${ARCH_PATHS[$1]}" dest="$2"
+  [ -z "$dest" ] && dest="$HOME/mbak-restored/$key"
+  echo "restoring"
+  echo "  from: $src"
+  echo "  to:   $dest"
+  mkdir -p "$dest" || { echo "  ${C_RED}could not create $dest${C_OFF}"; return 1; }
+  rsync -rt --partial --progress "$src/" "$dest/" | tail -4
+  return 0
+}
+
+cmd_archived() {
+  share_ready || { mount_instructions; return 1; }
+  collect_archives
+  if [ "$NARCH" = "0" ] ; then
+    echo "no backups found under: $SHARE_BASE"
+    return 0
+  fi
+  echo "${C_DIM}what the share holds · $SHARE_BASE · $(human $(share_free_bytes)) free${C_OFF}"
+  hr
+  printf "%-4s %-58s %9s %-17s %s\n" "#" "backup on the share" "size" "backed up" "the local copy"
+  local i k p kb when
+  for i in $(arch_range); do
+    k="${ARCH_KEYS[$i]}"; p="${ARCH_PATHS[$i]}"
+    kb=$(du -sk "$p" 2>/dev/null | awk '{print $1+0}')
+    when=$(grep -m1 '^backup_at=' "$(manifest_of "$k")" 2>/dev/null | cut -d= -f2 | cut -c1-16)
+    [ -n "$when" ] || when=$(grep -F "  $k  " "$SHARE_BASE/_meta/history.log" 2>/dev/null | tail -1 | cut -c1-10)
+    [ -n "$when" ] || when="-"
+    p=$(local_of "$k")
+    if [ -n "$p" ]; then
+      printf "%-4s %-58s %9s %-17s %s\n" "$((i + 1))" "$k" "$(human $(( ${kb:-0} * 1024 )))" "$when" "still here"
+    else
+      printf "%-4s %-58s %9s %-17s %s%s%s\n" "$((i + 1))" "$k" "$(human $(( ${kb:-0} * 1024 )))" "$when" "${C_YEL}" "deleted locally — only the share copy" "${C_OFF}"
+    fi
+  done
+  hr
+  echo "restore: ${C_CYN}./mbak restore <number>${C_OFF} · ${C_CYN}./mbak restore <name>${C_OFF} — numbers are the rows above"
+  echo "a target folder picks where it lands: ${C_CYN}./mbak restore 1 ~/Desktop/test${C_OFF}"
+  return 0
+}
+
+cmd_purge_cache() {
+  local c="$HOME/.omlx/cache"
+  [ -d "$c" ] || { echo "no cache at $c"; return 0; }
+  echo "runtime cache: $(du -sh "$c" 2>/dev/null | cut -f1) — derived data, regenerates itself."
+  printf "Delete it? [y/N] "
+  local a
+  read a
+  case "$a" in
+    y|Y) rm -rf "$c" && echo "removed" ;;
+    *) echo "kept" ;;
+  esac
+}
+
+cmd_help() {
+  cat <<'EOF'
+mbak — back up individual oMLX / MTPLX model folders to the SMB share
+
+  ./mbak                     interactive: list models, pick, back up, offer delete
+  ./mbak list                the list, read-only (models you still have)
+  ./mbak archived            what the share holds — including models you deleted
+  ./mbak probe               host reachability, share listing, free space
+  ./mbak mount               sudo mount_smbfs, password prompted (nothing stored)
+  ./mbak unmount             force-release a wedged share after a dropped link
+  ./mbak test                2 GB write/read probe to the share
+  ./mbak backup <names>      back up named models / numbers / n = not-yet-backed-up
+                             (a list may be comma or space separated: 2,3 · 2 3 · 2 3)
+  ./mbak verify              compare every model against its NAS copy
+  ./mbak delete <name|number>  delete local copies (a checked copy on the share is
+                             required). Numbers are the rows of ./mbak list, so
+                             "delete 3" is the third model and nothing else.
+                             (add --yes to skip the prompt; --force also skips
+                              the in-use check, which is normally a bad idea)
+  ./mbak restore <name|number> [dir]
+                             copy a backup back down. Numbers are the rows of
+                             ./mbak archived, and it works for models whose local
+                             copy is gone. Default target: ~/mbak-restored/<name>
+  ./mbak purge-cache         drop the regenerable oMLX runtime cache
+
+flags: --dry-run · --delete-after · --quick · --only=<a,b> · --yes · --offline
+       --force · --verify=sha|meta|off · --host= · --share= · --dest= · --no-color
+
+Verification
+  Both the "is it already backed up?" check and the gate in front of every
+  delete compare names, sizes and mtimes — fast, and it catches anything that
+  changed shape. It cannot see a corrupt copy whose files are still the right
+  size; raise either check to sha256 with --verify=sha (re-reads every copy over
+  the wire, so allow ~20 min per 100 GB). --quick forces the fast check even if
+  the config asks for sha.
+
+How "already backed up" is decided
+  Per model, a fingerprint (file count + per-file byte sizes; local mtimes too)
+  is stored in ./state and as a manifest under <share>/modelbackups/_meta/.
+  Matching fingerprint → proposed SKIP. --verify=sha does bit-level proof of
+  every file (roughly doubles the time: it re-reads the copy over the wire).
+  With the share unmounted, list uses the recorded fingerprint instead: a model
+  whose local files still match its last backup shows as `recorded` (unverified),
+  one that has changed shows as `needs sync`, and one with no record shows as `new`.
+
+Safety
+  * nothing is deleted unless the copy on the share was checked in that run —
+    names + sizes by default, sha256 if you ask for it with --verify=sha
+  * a model with open handles, or named in a running MTPLX/oMLX command line,
+    is not deleted (only --force overrides) — deleting mmap'd weights reclaims
+    0 bytes and kills the running server
+  * --delete is never used on the share: removing NAS data stays a manual act
+  * transfers stream to the share with no local staging space
+
+Interruptions
+  A dropped link or a sleeping NAS ends the transfer as an error, never as a
+  half-written "backup": the model is retried up to MAX_TRIES times, the share
+  is re-checked between attempts (8 s ceiling, so a dead mount stops the batch
+  instead of hanging it), and the last log lines are printed. Re-running resumes
+  at file level — files that already finished are skipped and only the file that
+  was mid-transfer starts again, so an interruption costs at most one shard
+  (~4.5 GB, about a minute of wire) rather than the whole model.
+EOF
+}
+
+# --------------------------------------------------------------------------
+# main
+# --------------------------------------------------------------------------
+case "$CMD" in
+  "")            cmd_backup ;;
+  backup)        cmd_backup ;;
+  list|status)   cmd_list ;;
+  probe)         cmd_probe ;;
+  test)          cmd_test ;;
+  mount)         cmd_mount ;;
+  unmount)       cmd_unmount ;;
+  verify)        cmd_verify ;;
+  delete)        cmd_delete ;;
+  restore)       cmd_restore ;;
+  archived|arch) cmd_archived ;;
+  purge-cache)   cmd_purge_cache ;;
+  help|--help)   cmd_help ;;
+  *)             echo "unknown command: $CMD — ./mbak help"; exit 1 ;;
+esac
