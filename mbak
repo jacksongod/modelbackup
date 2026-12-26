@@ -40,6 +40,7 @@ mkdir -p "$FP_DIR" 2>/dev/null
 ASSUME_NO=0
 DRY_RUN=0
 AUTO_DELETE=0
+PRUNE_EXTRAS=0
 FORCE=0
 QUICK=0
 OFFLINE=0
@@ -67,6 +68,7 @@ while [ $# -gt 0 ]; do
     --yes|-y)        ASSUME_NO=1 ;;
     --dry-run|-n)    DRY_RUN=1 ;;
     --delete-after)  AUTO_DELETE=1 ;;
+    --prune-extras)  PRUNE_EXTRAS=1 ;;
     --force)         FORCE=1 ;;
     --quick)         QUICK=1 ;;
     --offline)       OFFLINE=1 ;;
@@ -395,6 +397,40 @@ leftovers_in() {  # files on the share that did not come from a backup set
     -o -name '.*.??????' \) 2>/dev/null | head -4
 }
 
+# Relative paths present in the share copy but not in the local folder.
+share_only_files() {  # <src> <dst>
+  local sl dl line
+  sl=$(file_listing "$1" 2>/dev/null | sed 's/^[^|]*|//')
+  dl=$(file_listing "$2" 2>/dev/null | sed 's/^[^|]*|//')
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    case "
+$sl
+" in *"
+$line
+"*) ;; *) printf '%s\n' "$line" ;; esac
+  done <<EOF
+$dl
+EOF
+}
+
+# Remove share-only files from a backup copy (used with --prune-extras).
+prune_extras() {  # <src> <dst>
+  local extras n=0 line
+  extras=$(share_only_files "$1" "$2")
+  [ -z "$extras" ] && return 0
+  echo "  ${C_DIM}pruning share-only files (not in the local copy):${C_OFF}"
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    echo "    $line"
+    rm -f -- "$2/$line" && n=$((n + 1))
+  done <<EOF
+$extras
+EOF
+  echo "  ${C_GRN}pruned $n extra file(s)${C_OFF}"
+  return 0
+}
+
 state_file_of() { echo "$FP_DIR/$(echo "$1" | tr '/' '_')"; }
 
 # --------------------------------------------------------------------------
@@ -431,9 +467,10 @@ download_in_progress() {
 # --------------------------------------------------------------------------
 CUR_STATUS=""
 CUR_REMOTE=""
+CUR_EXTRA=0
 
-status_of() {  # <key> <srcdir>  → sets CUR_STATUS / CUR_REMOTE / CUR_LEFT
-  CUR_STATUS="new"; CUR_REMOTE=""; CUR_LEFT=""
+status_of() {  # <key> <srcdir>  → sets CUR_STATUS / CUR_REMOTE / CUR_LEFT / CUR_EXTRA
+  CUR_STATUS="new"; CUR_REMOTE=""; CUR_LEFT=""; CUR_EXTRA=0
   local src="$2" dst sf recorded_fp cur_fp
   if [ -z "$SHARE_BASE" ]; then
     # Offline: fall back to the last recorded fingerprint. `recorded` means a
@@ -459,9 +496,11 @@ status_of() {  # <key> <srcdir>  → sets CUR_STATUS / CUR_REMOTE / CUR_LEFT
   CUR_REMOTE="$dst"
   [ ! -d "$dst" ] && { CUR_STATUS="new"; return 0; }
   if ! compare_sets "$src" "$dst"; then
+    CUR_EXTRA="$CMP_EXTRA"
     CUR_STATUS="changed"
     return 0
   fi
+  CUR_EXTRA="$CMP_EXTRA"
   CUR_LEFT=$(leftovers_in "$dst")
   # with --verify=sha the "already backed up" answer is byte-true as well, not
   # just size-true (costs one read pass over the share, so it is opt-in)
@@ -514,6 +553,9 @@ print_list() {
     status_of "$key" "$path"
     st="$CUR_STATUS"
     lbl=$(status_label "$st"); col=$(status_colour "$st"); prop=$(status_proposal "$st")
+    if [ "$st" = "ok" ] && [ "${CUR_EXTRA:-0}" -gt 0 ]; then
+      prop="$prop (+$CUR_EXTRA extra on the share)"
+    fi
     read bytes files <<< "$(dir_stats "$path")"
     if is_in_use "$path"; then
       used="${C_RED}LOADED${C_OFF}"
@@ -806,6 +848,15 @@ do_backup() {
         echo "  ${C_DIM}(note: extra files in that folder, ignored by the check):${C_OFF}"
         echo "$CUR_LEFT" | sed 's/^/    /'
       fi
+      if [ "$PRUNE_EXTRAS" = "1" ] && [ "$DRY_RUN" != "1" ]; then
+        prune_extras "$path" "$dst"
+        if ! verify_model "$path" "$dst" >/dev/null; then
+          echo "  ${C_RED}re-verification failed after pruning — check the share copy${C_OFF}"
+          return 1
+        fi
+        echo "  ${C_GRN}pruned — share copy still matches${C_OFF}"
+        return 0
+      fi
       if [ "$ASSUME_NO" = "1" ] || [ "$DRY_RUN" = "1" ]; then
         echo "  ${C_DIM}skipped${C_OFF}"; return 0
       fi
@@ -879,6 +930,13 @@ do_backup() {
     fi
     echo "  ${C_GRN}verified${C_OFF}: $files files / $(human $bytes) present at the right size on the share"
     [ "$vrfy" != "sha" ] && echo "  ${C_DIM}names + sizes checked, not every byte — ./mbak verify sha does bit-level proof${C_OFF}"
+  fi
+  if [ "$PRUNE_EXTRAS" = "1" ] && [ "$DRY_RUN" != "1" ]; then
+    prune_extras "$path" "$dst"
+    if ! verify_model "$path" "$dst" >/dev/null; then
+      echo "  ${C_RED}re-verification failed after pruning — check the share copy${C_OFF}"
+      return 1
+    fi
   fi
   if [ "$DRY_RUN" = "1" ]; then
     echo "  ${C_DIM}(dry run ends here)${C_OFF}"
@@ -1177,7 +1235,7 @@ cmd_archived() {
   echo "${C_DIM}what the share holds · $SHARE_BASE · $(human $(share_free_bytes)) free${C_OFF}"
   hr
   printf "%-4s %-58s %9s %-17s %s\n" "#" "backup on the share" "size" "backed up" "the local copy"
-  local i k p kb when
+  local i k p kb when extras msg
   for i in $(arch_range); do
     k="${ARCH_KEYS[$i]}"; p="${ARCH_PATHS[$i]}"
     kb=$(du -sk "$p" 2>/dev/null | awk '{print $1+0}')
@@ -1186,7 +1244,11 @@ cmd_archived() {
     [ -n "$when" ] || when="-"
     p=$(local_of "$k")
     if [ -n "$p" ]; then
-      printf "%-4s %-58s %9s %-17s %s\n" "$((i + 1))" "$k" "$(human $(( ${kb:-0} * 1024 )))" "$when" "still here"
+      compare_sets "$p" "${ARCH_PATHS[$i]}" >/dev/null 2>&1
+      extras="${CMP_EXTRA:-0}"
+      msg="still here"
+      [ "$extras" -gt 0 ] && msg="$msg (+$extras extra on the share)"
+      printf "%-4s %-58s %9s %-17s %s\n" "$((i + 1))" "$k" "$(human $(( ${kb:-0} * 1024 )))" "$when" "$msg"
     else
       printf "%-4s %-58s %9s %-17s %s%s%s\n" "$((i + 1))" "$k" "$(human $(( ${kb:-0} * 1024 )))" "$when" "${C_YEL}" "deleted locally — only the share copy" "${C_OFF}"
     fi
@@ -1237,6 +1299,7 @@ mbak — back up individual oMLX / MTPLX model folders to the SMB share
 
 flags: --dry-run · --delete-after · --quick · --only=<a,b> · --yes · --offline
        --force · --verify=sha|meta|off · --host= · --share= · --dest= · --no-color
+       --prune-extras (remove share-only files after a successful verify)
 
 Verification
   Both the "is it already backed up?" check and the gate in front of every

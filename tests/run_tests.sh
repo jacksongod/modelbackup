@@ -99,6 +99,15 @@ assert_status "$out" 2 "new"
 out=$(run_mbak verify .omlx/TestModel) || fail "verify .omlx/TestModel failed: $out"
 expect_contains "$out" "matches the copy on the share"
 
+# 4b. A stale file dropped on the share shows as an extra; --prune-extras removes it.
+printf 'stale' > "$FAKE_SHARE/.omlx/TestModel/stale.bin"
+out=$(run_mbak archived) || fail "archived with extra failed: $out"
+expect_contains "$out" "(+1 extra on the share)"
+out=$(run_mbak backup --prune-extras .omlx/TestModel) || fail "backup --prune-extras failed: $out"
+expect_contains "$out" "pruned 1 extra file(s)"
+[ ! -f "$FAKE_SHARE/.omlx/TestModel/stale.bin" ] || fail "stale file still on the share after --prune-extras"
+[ -f "$FAKE_SHARE/.omlx/TestModel/model.safetensors" ] || fail "real model file lost during --prune-extras"
+
 # 5. Delete refuses when there is no share copy yet.
 out=$(run_mbak delete .mtplx/TestModelTwo) || fail "delete without backup failed: $out"
 expect_contains "$out" "refusing: no backup of this model exists on the share"
