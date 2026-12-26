@@ -1,125 +1,90 @@
-# mbak — per-model backup of local LLM weights to the SMB share
+# mbak
 
-Backs up individual model folders from `~/.omlx/models` and `~/.mtplx/models`
-to an SMB share (set in `config`), one folder per model, then offers to delete
-the local copy so the space comes back.
+Back up individual local LLM model folders to an SMB share — one folder per model — then delete the local copy when you want the space back.
 
-Written for macOS with an SMB share. No dependencies beyond what ships with
-macOS (`rsync`, `find`, `stat`, `shasum`, `mount_smbfs`).
+It streams files straight to the share with `rsync` (no local staging), checks the share copy before deleting anything, and skips models that are already backed up.
 
-## Why it is shaped this way
+## Setup
 
-| requirement | how it is met |
-|---|---|
-| use as little local disk as possible | nothing is ever staged locally: no tar, no `.zip`, no compression, no temp file. `rsync` streams the model straight onto the share and keeps its resume file **on the share**. Local disk used by a run: a few KB of index + log. |
-| separate backup per model | each model folder maps 1:1 to `<share>/modelbackups/<tool>/<path>`, with its own manifest in `_meta/`. Back up, re-run, verify, restore or delete any one of them alone. |
-| skip what is already backed up | a fingerprint (file count + per-file byte sizes) is compared against the copy on the share. Matching → shown as `backed-up` and **proposed for SKIP**. With the share unmounted, `list` falls back to the recorded fingerprint: `recorded` if the local files still match the last backup, `needs sync` if they have changed, `new` if there is no record. |
-| pick models manually | interactive menu, or `./mbak backup 1,4`, `./mbak backup <name>`, `--only=n` (= only the ones not already backed up). Numbers are the rows of `./mbak list` and work in `backup` and `delete`; `restore` numbers come from `./mbak archived`, since its subject is what is on the share. Lists may be comma or space separated. |
-| never delete a loaded model | `lsof` on the folder + a `ps` scan for the path/name + the MTPLX live-server marker. A loaded model is blocked from deletion, and it is right: deleting mmap'd weights frees **zero** bytes until the server exits. |
-| don't delete against an unchecked backup | every delete re-checks the copy on the share in that same run, and refuses if it does not match. Default check is the fast one: file names + sizes (catches missing or resized files). `--verify=sha` raises it to sha256 over every file — ~20 min per 100 GB, and the only thing that catches a corrupt copy that kept its size. |
+1. Copy the template and edit it for your setup:
 
-Compression is deliberately off: `.safetensors` weights are already quantised and
-do not shrink, so zstd would only burn CPU and time.
-Small-file overhead is not a problem either — model folders here are usually
-a few dozen files, most of them multi-GB. The rsync path runs at whatever
-the link allows; `./mbak test` measures what you actually get.
+   ```bash
+   cp config.example config
+   ```
 
-## First run
+2. Mount the share:
 
-```
-./mbak probe          # can we reach the NAS? which shares? free space?
-./mbak test           # 2 GB write/read probe → real throughput, then it deletes the probe file
-./mbak                # the menu: pick models, back up, offer delete
-```
+   ```bash
+   ./mbak mount
+   ```
 
-Mounting the share (once, then it stays):
+   Or use Finder: `⌘K` → `smb://youruser@192.168.1.10/myshare`.
 
-* **A — Finder** `⌘K` → `smb://youruser@192.168.1.10/myshare`, tick
-  *Remember this password in my keychain*. `mbak` detects the mounted volume.
-* **B — `./mbak mount`** runs `sudo mount_smbfs` and *prompts* for the password,
-  so it appears in no file, no shell history and no `ps` output.
+## Everyday commands
 
-## Commands
-
-```
-./mbak                        menu: list → select → back up → offer delete
-./mbak list                   the models you still have locally (shows LOADED for in-use ones)
-./mbak archived               everything sitting on the share — including models
-                              you deleted locally, with the date each was backed up
-./mbak probe                  reachability, share list, free space
-./mbak mount                  mount the share (password prompted)
-./mbak test                   2 GB speed probe against the share
-./mbak backup <1,3|name|n|a>  back up; 'n' = everything not already backed up
-./mbak verify [sha]           compare local files against the share (sha = bit-level)
-./mbak delete <name|number>  delete local copies: re-checks the copy on the share
-                              first (fast check; `--verify=sha` for byte proof),
-                              then asks per model. `--yes` does not make it delete
-                              by itself — it still asks.
-./mbak restore <name|number> [dir]
-                              copy a backup back down (default ~/mbak-restored/…).
-                              Works even for models you deleted locally — that is
-                              what ./mbak archived is for.
-./mbak purge-cache            drop the regenerable ~/.omlx/cache
+```bash
+./mbak list                       # local models and backup status
+./mbak archived                   # what's on the share, including deleted-local models
+./mbak backup 1,3                 # back up by list number, or by name / n / a
+./mbak backup --only=n            # back up only models not already backed up
+./mbak verify                     # fast check: names + sizes
+./mbak --verify=sha verify        # byte-level check (slower)
+./mbak delete 1                   # delete a local copy after checking the share copy
+./mbak restore 1                  # restore from archived list (numbers differ from list)
+./mbak restore 1 ~/Desktop/test   # restore to a specific folder
 ```
 
-Flags: `--dry-run` `--delete-after` `--quick` `--only=<a,b>` `--yes` `--offline`
-`--force` `--verify=sha|meta|off` `--host=` `--share=` `--dest=` `--no-color`
+Other useful ones:
 
-Deleting in a script needs an explicit `y` on purpose:
-`printf 'y\n' | ./mbak delete example-model`
-
-## What ends up on the share
-
-```
-myshare/modelbackups/
-  <tool>/<namespace>/<example-model>/    files, mirrored
-  <tool>/<example-model>/                files, mirrored
-  _meta/<model>.manifest                        size, file count, checksums, date
-  _meta/history.log                             append-only history
+```bash
+./mbak probe                      # reachability, shares, free space
+./mbak test                       # 2 GB write/read speed probe
+./mbak purge-cache                # remove regenerable ~/.omlx/cache
+./mbak                            # interactive menu
 ```
 
-Excluded: `.cache/` (HuggingFace download bookkeeping), `.DS_Store`, `._*`.
-Everything else — including `config.json`, tokenizer files,
-`model.safetensors.index.json`, `chat_template.jinja`, `mtplx_runtime.json`,
-`.mtplx-source.json` — is copied, because a model missing those will not reload.
-`~/.omlx/cache` (runtime scratch) is **not** a backup target.
+## Status meanings
+
+When the share is mounted, `list` compares against the share:
+
+- `backed-up` — share copy matches (names + sizes, or bytes with `--verify=sha`)
+- `needs sync` — share copy is missing files or differs
+- `new` — not on the share
+
+When the share is **not** mounted, `list` uses the last recorded fingerprint:
+
+- `recorded` — a backup was recorded and local files still match it (unverified)
+- `needs sync` — local files changed since the last recorded backup
+- `new` — no recorded backup
 
 ## Deleting local copies
 
-`mbak` offers it after each verified backup (`--delete-after`), and
-`./mbak delete <name>` does it on its own. It refuses when:
+`delete` only removes the local copy. It checks the share copy first and refuses if:
 
-* the model is in use (`LOADED`) — quitting MTPLX/oMLX first is required;
-* the copy on the share is missing, short, or byte-different (sha256 proof,
-  unless --quick); the share is not mounted, so nothing can be checked;
-* a running process would still hold the files afterwards.
+- the model is in use (`LOADED`)
+- the share copy is missing or doesn't match
+- the share isn't mounted
 
-It also re-checks `df` afterwards, because a "deleted" file that a process still
-holds open has not actually freed anything.
+For scripts, feed an explicit `y`:
 
-## Notes for this network
+```bash
+printf 'y\n' | ./mbak delete example-model
+```
 
-* A 1 GbE link tops out near 110–125 MB/s; `./mbak test` measures what you actually get.
-* If the server writes to a fast cache tier first and moves data later, the
-  write target is fast — the link is the limit.
-* The share is a plain SMB3 share: leave "hide unreadable/Apple protocol" alone,
-  and don't enable SMB encryption on it (it would cost roughly a third of the
-  link on this CPU/thread count for no benefit on a LAN).
-* Interrupted transfers resume: re-running `./mbak` re-detects a `partial` model
-  and continues the big files instead of restarting them.
-* If a copy ever looks wrong: `./mbak verify sha` does bit-level proof of every
-  file, and the MTPLX models carry their upstream `sha256` in
-  `.mtplx-source.json` if you ever want a third opinion.
+## Configuration
 
-## Single-copy warning
+`config` is local-only. `config.example` is the template. The main settings are:
 
-`example-model` may be re-downloadable from its upstream source, but only
-slowly. Once a local copy is deleted, the share copy is the only other one.
-Keep at least one third copy (another share, a disk, or B2/Backblaze via a
-second tool) of anything you would hate to re-download.
+- `NAS_HOST`, `NAS_SHARE`, `NAS_USER` — where backups go
+- `DEST_ROOT` — folder inside the share (default: `modelbackups`)
+- `SRC_ROOTS` — local model roots to scan
+- `VERIFY` — `meta` (fast), `sha` (byte proof), or `off`
+- `MIN_FREE_GB`, `RSYNC_TIMEOUT`, `MAX_TRIES`
+
+Command-line flags override the config file.
 
 ## Files here
 
-* `mbak` — the tool (bash 3.2 compatible)
-* `config.example` — template for host / share / user / paths / verify mode / excludes. Copy to `config` and edit; `config` itself is local-only.
-* `state/` — a few KB of per-model fingerprints, `run.log`, `last-transfer.log`
+- `mbak` — the tool (bash 3.2 compatible)
+- `config.example` — template; copy to `config` and edit
+- `state/` — fingerprints and logs (gitignored)
