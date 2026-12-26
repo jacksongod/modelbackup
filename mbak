@@ -580,8 +580,9 @@ cmd_list() {
   hr
   print_list
   hr
+  echo "numbers above are ./mbak list numbers — backup, delete and verify use these"
   echo "back up: ${C_CYN}./mbak${C_OFF} (menu) · ${C_CYN}./mbak backup 1,4${C_OFF} · ${C_CYN}./mbak backup --only=n${C_OFF}"
-  echo "what is on the share, including models you deleted: ${C_CYN}./mbak archived${C_OFF}"
+  echo "what is on the share, including models you deleted: ${C_CYN}./mbak archived${C_OFF} (restore numbers come from there)"
 }
 
 # --------------------------------------------------------------------------
@@ -1254,6 +1255,7 @@ cmd_archived() {
     fi
   done
   hr
+  echo "numbers above are ./mbak archived numbers — restore only (not ./mbak list numbers)"
   echo "restore: ${C_CYN}./mbak restore <number>${C_OFF} · ${C_CYN}./mbak restore <name>${C_OFF} — numbers are the rows above"
   echo "a target folder picks where it lands: ${C_CYN}./mbak restore 1 ~/Desktop/test${C_OFF}"
   return 0
@@ -1285,7 +1287,9 @@ mbak — back up individual oMLX / MTPLX model folders to the SMB share
   ./mbak test                2 GB write/read probe to the share
   ./mbak backup <names>      back up named models / numbers / n = not-yet-backed-up
                              (a list may be comma or space separated: 2,3 · 2 3 · 2 3)
+                             numbers are the rows of ./mbak list
   ./mbak verify              compare every model against its NAS copy
+                             (numbers are the rows of ./mbak list)
   ./mbak delete <name|number>  delete local copies (a checked copy on the share is
                              required). Numbers are the rows of ./mbak list, so
                              "delete 3" is the third model and nothing else.
@@ -1293,8 +1297,9 @@ mbak — back up individual oMLX / MTPLX model folders to the SMB share
                               the in-use check, which is normally a bad idea)
   ./mbak restore <name|number> [dir]
                              copy a backup back down. Numbers are the rows of
-                             ./mbak archived, and it works for models whose local
-                             copy is gone. Default target: ~/mbak-restored/<name>
+                             ./mbak archived (not ./mbak list), and it works for models
+                             whose local copy is gone. Default target: ~/mbak-restored/<name>
+                             Names work everywhere and are safest when unsure.
   ./mbak purge-cache         drop the regenerable oMLX runtime cache
 
 flags: --dry-run · --delete-after · --quick · --only=<a,b> · --yes · --offline

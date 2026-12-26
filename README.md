@@ -31,9 +31,15 @@ It streams files straight to the share with `rsync` (no local staging), checks t
 ./mbak verify                     # fast check: names + sizes
 ./mbak --verify=sha verify        # byte-level check (slower)
 ./mbak delete 1                   # delete a local copy after checking the share copy
-./mbak restore 1                  # restore from archived list (numbers differ from list)
+./mbak restore 1                  # restore by archived number, or by name
 ./mbak restore 1 ~/Desktop/test   # restore to a specific folder
 ```
+
+### Numbers
+
+- `backup`, `delete`, and `verify` use numbers from `./mbak list`.
+- `restore` uses numbers from `./mbak archived`.
+- Names work everywhere and don't depend on numbering — use a name when unsure.
 
 Other useful ones:
 
