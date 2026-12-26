@@ -302,7 +302,7 @@ collect_archives() {
     NARCH=$((NARCH + 1))
   done <<EOF
 $(find "$SHARE_BASE" -name _meta -prune -o -name '*.safetensors' -print 2>/dev/null \
-  | sed 's|/[^/]*$||' | sort -u)
+  | sed 's|/[^/]*$||' | LC_ALL=C sort -u)
 EOF
 }
 
