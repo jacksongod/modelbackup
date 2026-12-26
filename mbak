@@ -1143,13 +1143,27 @@ cmd_restore() {
 }
 
 restore_archive() {   # <archive index> <target dir, may be empty>
-  local key="${ARCH_KEYS[$1]}" src="${ARCH_PATHS[$1]}" dest="$2"
+  local key="${ARCH_KEYS[$1]}" src="${ARCH_PATHS[$1]}" dest="$2" rc
   [ -z "$dest" ] && dest="$HOME/mbak-restored/$key"
   echo "restoring"
   echo "  from: $src"
   echo "  to:   $dest"
   mkdir -p "$dest" || { echo "  ${C_RED}could not create $dest${C_OFF}"; return 1; }
+  if [ -n "$(find "$dest" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null)" ]; then
+    echo "  ${C_YEL}target already has files — rsync will merge into it${C_OFF}"
+  fi
   rsync -rt --partial --progress "$src/" "$dest/" | tail -4
+  rc=${PIPESTATUS[0]}
+  if [ "$rc" != "0" ] && [ "$rc" != "23" ] && [ "$rc" != "24" ]; then
+    echo "  ${C_RED}rsync exit $rc — restore incomplete${C_OFF}"
+    return "$rc"
+  fi
+  if ! compare_sets "$src" "$dest"; then
+    echo "  ${C_RED}restored copy does not match the backup${C_OFF}"
+    echo "$CMP_BAD" | sed 's/^/    /'
+    return 1
+  fi
+  echo "  ${C_GRN}restored — files present at the right size${C_OFF}"
   return 0
 }
 
