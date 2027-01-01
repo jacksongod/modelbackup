@@ -33,6 +33,7 @@ It streams files straight to the share with `rsync` (no local staging), checks t
 ./mbak verify                     # fast check: names + sizes
 ./mbak --verify=sha verify        # byte-level check (slower)
 ./mbak delete 1                   # delete a local copy after checking the share copy
+./mbak keep 1                     # never delete this local copy — your call, not the script's
 ./mbak restore 1                  # restore by archived number, or by name
 ./mbak restore 1 ~/Desktop/test   # restore to a specific folder
 ```

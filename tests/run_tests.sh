@@ -137,6 +137,13 @@ out=$(run_mbak --offline list) || fail "offline list after touch failed"
 assert_status "$out" 1 "needs sync"
 assert_status "$out" 2 "recorded"
 
+# 7b. keep holds a local copy against delete; unkeep releases it.
+run_mbak keep .omlx/TestModel || fail "keep failed"
+out=$(run_mbak_delete_y .omlx/TestModel) || fail "delete with keep failed: $out"
+expect_contains "$out" "kept — on your keep list"
+[ -d "$OMLX_MODELS/TestModel" ] || fail "kept model was deleted"
+run_mbak unkeep .omlx/TestModel || fail "unkeep failed"
+
 # 8. Delete model 1 with an explicit y; local dir goes, share copy stays.
 out=$(run_mbak_delete_y .omlx/TestModel) || fail "delete .omlx/TestModel failed: $out"
 expect_contains "$out" "deleted"

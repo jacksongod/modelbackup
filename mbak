@@ -13,6 +13,7 @@
 
 MBAK_HOME="${MBAK_HOME:-$(cd "$(dirname "$0")" && pwd)}"
 STATE_DIR="$MBAK_HOME/state"
+KEEP_FILE="$STATE_DIR/keep-local"
 FP_DIR="$STATE_DIR/fp"
 LOG_FILE="$STATE_DIR/run.log"
 
@@ -58,7 +59,7 @@ CMD=""
 # so "mbak --dest=/x list" and "mbak backup 4" both parse correctly.
 is_command_word() {
   case "$1" in
-    list|status|probe|test|mount|unmount|verify|delete|restore|backup|archived|arch|purge-cache|help|doctor|auto) return 0 ;;
+    list|status|probe|test|mount|unmount|verify|delete|restore|backup|archived|arch|purge-cache|help|doctor|auto|keep|unkeep) return 0 ;;
   esac
   return 1
 }
@@ -568,6 +569,9 @@ print_list() {
     if [ "$st" = "ok" ] && [ "${CUR_EXTRA:-0}" -gt 0 ]; then
       prop="$prop (+$CUR_EXTRA extra on the share)"
     fi
+    if [ -f "$KEEP_FILE" ] && grep -Fxq "$key" "$KEEP_FILE" 2>/dev/null; then
+      prop="$prop · keep"
+    fi
     read bytes files <<< "$(dir_stats "$path")"
     if is_in_use "$path"; then
       used="${C_RED}LOADED${C_OFF}"
@@ -765,8 +769,15 @@ EOF
 # --------------------------------------------------------------------------
 # deleting local copies
 # --------------------------------------------------------------------------
-delete_local() {  # <dir> <ask:0|1> <copy on the share, or "">
+delete_local() {  # <dir> <ask:0|1> <copy on the share, or ""> <key, or "">
   local dir="$1" ask="$2" remote="$3" ans before after freed held saved_v
+  # "in use" is partly subjective: the keep list is the user's say-so that
+  # this local copy must stay, whatever lsof / ps say.
+  if [ -n "$4" ] && [ -f "$KEEP_FILE" ] && grep -Fxq "$4" "$KEEP_FILE" && [ "$FORCE" != "1" ]; then
+    echo "  ${C_DIM}kept — on your keep list (./mbak unkeep \"$(basename "$dir")\" to release)${C_OFF}"
+    logit "KEPT $dir"
+    return 0
+  fi
   if is_in_use "$dir"; then
     hr
     echo "${C_RED}${C_BLD}REFUSED — this model is in use.${C_OFF}"
@@ -995,7 +1006,7 @@ do_backup() {
   } >> "$SHARE_BASE/_meta/history.log" 2>/dev/null
 
   if [ "$AUTO_DELETE" = "1" ]; then
-    delete_local "$path" 1 "$dst"
+    delete_local "$path" 1 "$dst" "$key"
   fi
   return 0
 }
@@ -1222,7 +1233,34 @@ cmd_delete() {
       echo "${C_RED}refusing: no backup of this model exists on the share${C_OFF}"
       continue
     fi
-    delete_local "$path" 1 "$dst"
+    delete_local "$path" 1 "$dst" "$key"
+  done 3<<EOF
+$PICKS
+EOF
+  return 0
+}
+
+cmd_keep() {  # <keep|unkeep>
+  local mode="$1" i key
+  collect_models
+  [ "$NMODELS" = "0" ] && { echo "no models found under: $SRC_ROOTS"; return 1; }
+  [ -n "$SELECTORS" ] || { echo "usage: ./mbak $mode <name|number>"; return 1; }
+  resolve_selectors
+  [ -z "$PICKS" ] && { echo "${C_RED}nothing selected${C_OFF} — that is not a model number or name (see ./mbak list)"; return 1; }
+  while IFS= read -r i <&3; do
+    [ -z "$i" ] && continue
+    key="${MODEL_KEYS[$i]}"
+    if [ "$mode" = "keep" ]; then
+      touch "$KEEP_FILE" 2>/dev/null
+      grep -Fxq "$key" "$KEEP_FILE" 2>/dev/null || echo "$key" >> "$KEEP_FILE"
+      echo "kept: $key"
+    else
+      if [ -f "$KEEP_FILE" ]; then
+        grep -Fxv "$key" "$KEEP_FILE" > "$KEEP_FILE.tmp" 2>/dev/null
+        mv "$KEEP_FILE.tmp" "$KEEP_FILE"
+      fi
+      echo "unkept: $key"
+    fi
   done 3<<EOF
 $PICKS
 EOF
@@ -1382,6 +1420,9 @@ mbak — back up individual oMLX / MTPLX model folders to the SMB share
   ./mbak auto                unattended: back up only not-yet-backed-up models
                              (--delete-after deletes each local copy once its
                              share copy verifies; loaded models are kept)
+  ./mbak keep <name|number>  mark a model to never delete its local copy
+                             ("in use" is subjective — this is your call);
+                             ./mbak unkeep releases it
   ./mbak probe               host reachability, share listing, free space
   ./mbak mount               sudo mount_smbfs, password prompted (nothing stored)
   ./mbak unmount             force-release a wedged share after a dropped link
@@ -1461,6 +1502,8 @@ case "$CMD" in
   archived|arch) cmd_archived ;;
   doctor)        cmd_doctor ;;
   auto)          cmd_auto ;;
+  keep)          cmd_keep keep ;;
+  unkeep)        cmd_keep unkeep ;;
   purge-cache)   cmd_purge_cache ;;
   help|--help)   cmd_help ;;
   *)             echo "unknown command: $CMD — ./mbak help"; exit 1 ;;
