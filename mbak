@@ -32,7 +32,35 @@ MAX_TRIES=3
 EXCLUDES=".cache .DS_Store ._*"
 SKIP_MOUNT_CHECK="${MBAK_SKIP_MOUNT_CHECK:-0}"
 
-[ -f "$MBAK_HOME/config" ] && . "$MBAK_HOME/config"
+# Config is data, not code: parse KEY=value lines only, whitelist the keys,
+# and reject anything that looks like shell syntax. No `source`, so a stray
+# `;` or `$(...)` in the file can never execute anything.
+load_config() {
+  [ -f "$MBAK_HOME/config" ] || return 0
+  local line key val
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in ''|'#'*) continue ;; esac
+    case "$line" in *=*) ;; *) continue ;; esac
+    key=${line%%=*}
+    val=${line#*=}
+    case "$val" in \"*\") val=${val#\"}; val=${val%\"} ;; esac
+    val=${val//\$\{HOME\}/$HOME}
+    val=${val//\$HOME/$HOME}
+    case "$key" in
+      NAS_HOST|NAS_SHARE|NAS_USER|DEST_ROOT|SRC_ROOTS|VERIFY|MIN_FREE_GB|RSYNC_TIMEOUT|MAX_TRIES|EXCLUDES) ;;
+      *) continue ;;
+    esac
+    # reject leftover $ / shell metachars — values are plain text only
+    case "$val" in *'$'*|*'`'*|*';'*|*'&'*|*'|'*) continue ;; esac
+    case "$key" in
+      MIN_FREE_GB|RSYNC_TIMEOUT|MAX_TRIES) case "$val" in *[!0-9]*) continue ;; esac ;;
+      VERIFY) case "$val" in meta|sha|off) ;; *) continue ;; esac ;;
+      NAS_HOST|NAS_SHARE|NAS_USER|DEST_ROOT) case "$val" in *' '*) continue ;; esac ;;
+    esac
+    printf -v "$key" '%s' "$val"
+  done < "$MBAK_HOME/config"
+}
+load_config
 mkdir -p "$FP_DIR" 2>/dev/null
 
 # --------------------------------------------------------------------------
