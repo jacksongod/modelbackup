@@ -44,6 +44,7 @@ It streams files straight to the share with `rsync` (no local staging), checks t
 Other useful ones:
 
 ```bash
+./mbak doctor                    # config, share, local/archived counts
 ./mbak probe                      # reachability, shares, free space
 ./mbak test                       # 2 GB write/read speed probe
 ./mbak purge-cache                # remove regenerable ~/.omlx/cache

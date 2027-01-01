@@ -58,7 +58,7 @@ CMD=""
 # so "mbak --dest=/x list" and "mbak backup 4" both parse correctly.
 is_command_word() {
   case "$1" in
-    list|status|probe|test|mount|unmount|verify|delete|restore|backup|archived|arch|purge-cache|help) return 0 ;;
+    list|status|probe|test|mount|unmount|verify|delete|restore|backup|archived|arch|purge-cache|help|doctor) return 0 ;;
   esac
   return 1
 }
@@ -738,20 +738,24 @@ verify_model() {  # <src> <dst>  → prints problems, rc!=0 on mismatch
   fi
   if [ "$VERIFY" = "sha" ]; then
     # both sides hashed at the same time, so the local read never waits on the
-    # slower read back from the share (hashing is ~5x faster than the wire)
-    lf="$STATE_DIR/.sha-local"; rf="$STATE_DIR/.sha-remote"
+    # slower read back from the share (hashing is ~5x faster than the wire).
+    # Temp files are named per process, so two concurrent runs never clobber
+    # each other's hash lists, and an interrupt cleans its own pair up.
+    lf="$STATE_DIR/.sha-local.$$"; rf="$STATE_DIR/.sha-remote.$$"
+    trap "rm -f '$lf' '$rf'" EXIT
     ( cd "$src" && find . -name .cache -prune -o -type f ! -name '._*' ! -name '.DS_Store' \
         -print0 | xargs -0 shasum -a 256 > "$lf" 2>/dev/null ) &
     ( cd "$dst" && find . -name .cache -prune -o -type f ! -name '._*' ! -name '.DS_Store' \
         -print0 | xargs -0 shasum -a 256 > "$rf" 2>/dev/null ) &
     wait
+    sort -o "$lf" "$lf" 2>/dev/null
+    sort -o "$rf" "$rf" 2>/dev/null
     while IFS= read -r l; do
       [ -z "$l" ] && continue
-      p=${l#*  }
-      if ! grep -Fqx -- "$l" "$rf" 2>/dev/null; then
-        echo "  sha differs (or missing) on the share: $p"; bad=1
-      fi
-    done < "$lf"
+      echo "  sha differs (or missing) on the share: ${l#*  }"; bad=1
+    done <<EOF
+$(comm -23 "$lf" "$rf" 2>/dev/null)
+EOF
     rm -f "$lf" "$rf"
   fi
   [ "$bad" = "1" ] && return 1
@@ -1044,7 +1048,29 @@ $SELECTORS
 EOF
 }
 
+LOCK_DIR="$STATE_DIR/mbak.lock"
+
+# Mutating commands (backup / delete / restore) take a lock so two runs never
+# write state/ or the same backup folder at once. The lock is a directory
+# (mkdir is atomic); a stale lock from a killed run is reclaimed.
+acquire_lock() {
+  local pid
+  if [ -d "$LOCK_DIR" ]; then
+    pid=$(cat "$LOCK_DIR/pid" 2>/dev/null)
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+      echo "${C_RED}another mbak is already running (pid $pid) — re-run after it finishes${C_OFF}"
+      return 1
+    fi
+    rm -rf "$LOCK_DIR"
+  fi
+  mkdir "$LOCK_DIR" 2>/dev/null || return 1
+  echo $$ > "$LOCK_DIR/pid"
+  trap 'rm -rf "$LOCK_DIR"' EXIT
+  return 0
+}
+
 cmd_backup() {
+  acquire_lock || return 1
   share_ready || { mount_instructions; return 1; }
   collect_models
   [ "$NMODELS" = "0" ] && { echo "no models found under: $SRC_ROOTS"; return 1; }
@@ -1133,6 +1159,7 @@ cmd_verify() {
 }
 
 cmd_delete() {
+  acquire_lock || return 1
   local i key path dst
   collect_models
   [ "$NMODELS" = "0" ] && { echo "no models found under: $SRC_ROOTS"; return 1; }
@@ -1179,6 +1206,7 @@ EOF
 }
 
 cmd_restore() {
+  acquire_lock || return 1
   share_ready || { mount_instructions; return 1; }
   local sel target i
   collect_archives
@@ -1286,6 +1314,39 @@ cmd_purge_cache() {
   esac
 }
 
+cmd_doctor() {
+  echo "mbak doctor"
+  hr
+  if [ -f "$MBAK_HOME/config" ]; then
+    echo "config: $MBAK_HOME/config (found)"
+  else
+    echo "config: none — using built-in defaults"
+  fi
+  echo "  target: //$NAS_USER@$NAS_HOST/$NAS_SHARE/$DEST_ROOT"
+  echo "  verify: $VERIFY"
+  if share_ready; then
+    echo "share: mounted — backup root $SHARE_BASE, $(human $(share_free_bytes)) free"
+  else
+    echo "share: not mounted (run ./mbak mount)"
+  fi
+  collect_models
+  local total=0 i ds nfp
+  for i in $(model_range); do
+    ds=$(dir_stats "${MODEL_PATHS[$i]}")
+    total=$((total + ${ds%% *}))
+  done
+  echo "local models: $NMODELS ($(human $total) total)"
+  if [ -n "$SHARE_BASE" ]; then
+    collect_archives
+    echo "archived backups: $NARCH"
+  else
+    echo "archived backups: unknown (share not mounted)"
+  fi
+  nfp=$(find "$FP_DIR" -type f 2>/dev/null | wc -l | tr -d ' ')
+  echo "state: $nfp fingerprint(s) in $FP_DIR"
+  return 0
+}
+
 cmd_help() {
   cat <<'EOF'
 mbak — back up individual oMLX / MTPLX model folders to the SMB share
@@ -1293,6 +1354,7 @@ mbak — back up individual oMLX / MTPLX model folders to the SMB share
   ./mbak                     interactive: list models, pick, back up, offer delete
   ./mbak list                the list, read-only (models you still have)
   ./mbak archived            what the share holds — including models you deleted
+  ./mbak doctor              health check: config, share, local/archived counts
   ./mbak probe               host reachability, share listing, free space
   ./mbak mount               sudo mount_smbfs, password prompted (nothing stored)
   ./mbak unmount             force-release a wedged share after a dropped link
@@ -1370,6 +1432,7 @@ case "$CMD" in
   delete)        cmd_delete ;;
   restore)       cmd_restore ;;
   archived|arch) cmd_archived ;;
+  doctor)        cmd_doctor ;;
   purge-cache)   cmd_purge_cache ;;
   help|--help)   cmd_help ;;
   *)             echo "unknown command: $CMD — ./mbak help"; exit 1 ;;
