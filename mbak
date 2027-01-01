@@ -121,13 +121,13 @@ MOUNT_POINT=""
 
 find_mount_point() {
   local m
-  m=$(mount 2>/dev/null | grep -i smb | grep -i -e "$NAS_SHARE" -e "$NAS_HOST" | head -1)
+  # Trust only an actual SMB mount line naming our exact share. A plain
+  # /Volumes/<share> directory (stale, or a local folder) is not a mount —
+  # accepting it could point verification and deletion at the wrong copy.
+  m=$(mount 2>/dev/null | grep -i smb | grep -iF "//$NAS_HOST/$NAS_SHARE" | head -1)
+  [ -n "$m" ] || m=$(mount 2>/dev/null | grep -i smb | grep -iF "//$NAS_USER@$NAS_HOST/$NAS_SHARE" | head -1)
   if [ -n "$m" ]; then
     MOUNT_POINT=$(echo "$m" | sed -e 's/.* on //' -e 's/ (.*//')
-    return 0
-  fi
-  if [ -d "/Volumes/$NAS_SHARE" ] && [ -w "/Volumes/$NAS_SHARE" ]; then
-    MOUNT_POINT="/Volumes/$NAS_SHARE"
     return 0
   fi
   MOUNT_POINT=""
@@ -730,7 +730,7 @@ copy_model() {  # <src> <dst> <logfile>
 }
 
 verify_model() {  # <src> <dst>  → prints problems, rc!=0 on mismatch
-  local src="$1" dst="$2" bad=0 lf rf l p
+  local src="$1" dst="$2" bad=0 lf rf l p lp rp lrc rrc comm_out
   if ! compare_sets "$src" "$dst"; then
     echo "$CMP_BAD" | while IFS= read -r l; do
       [ -z "$l" ] && continue
@@ -748,17 +748,27 @@ verify_model() {  # <src> <dst>  → prints problems, rc!=0 on mismatch
     lf="$STATE_DIR/.sha-local.$$"; rf="$STATE_DIR/.sha-remote.$$"
     trap "rm -f '$lf' '$rf'" EXIT
     ( cd "$src" && find . -name .cache -prune -o -type f ! -name '._*' ! -name '.DS_Store' \
-        -print0 | xargs -0 shasum -a 256 > "$lf" 2>/dev/null ) &
+        -print0 | xargs -0 shasum -a 256 > "$lf" 2>/dev/null ) & lp=$!
     ( cd "$dst" && find . -name .cache -prune -o -type f ! -name '._*' ! -name '.DS_Store' \
-        -print0 | xargs -0 shasum -a 256 > "$rf" 2>/dev/null ) &
-    wait
-    sort -o "$lf" "$lf" 2>/dev/null
-    sort -o "$rf" "$rf" 2>/dev/null
+        -print0 | xargs -0 shasum -a 256 > "$rf" 2>/dev/null ) & rp=$!
+    wait $lp; lrc=$?
+    wait $rp; rrc=$?
+    # Never trust a hash list that came from a failed pipeline: an unreadable
+    # file would silently drop out and the comparison could still pass.
+    if [ "$lrc" != "0" ] || [ "$rrc" != "0" ] || [ ! -s "$lf" ] || [ ! -s "$rf" ]; then
+      echo "  ${C_RED}sha hashing failed (local rc=$lrc, share rc=$rrc) — not trusting this check${C_OFF}"
+      rm -f "$lf" "$rf"
+      return 1
+    fi
+    sort -o "$lf" "$lf" 2>/dev/null || { rm -f "$lf" "$rf"; return 1; }
+    sort -o "$rf" "$rf" 2>/dev/null || { rm -f "$lf" "$rf"; return 1; }
+    comm_out=$(comm -23 "$lf" "$rf" 2>/dev/null); crc=$?
+    [ "$crc" != "0" ] && { echo "  ${C_RED}sha comparison failed${C_OFF}"; rm -f "$lf" "$rf"; return 1; }
     while IFS= read -r l; do
       [ -z "$l" ] && continue
       echo "  sha differs (or missing) on the share: ${l#*  }"; bad=1
     done <<EOF
-$(comm -23 "$lf" "$rf" 2>/dev/null)
+$comm_out
 EOF
     rm -f "$lf" "$rf"
   fi
@@ -982,7 +992,6 @@ do_backup() {
   {
     echo "# mbak manifest v1"
     echo "backup_at=$now"
-    echo "source=$path"
     echo "dest=$key"
     echo "bytes=$bytes"
     echo "files=$files"
@@ -1002,7 +1011,7 @@ do_backup() {
   # one line of history on the share, so the backup is self-describing later
   {
     mkdir -p "$(dirname "$mf")" 2>/dev/null
-    echo "$now  $key  $bytes bytes  $files files  verify=$VERIFY  host=$(hostname -s)"
+    echo "$now  $key  $bytes bytes  $files files  verify=$VERIFY"
   } >> "$SHARE_BASE/_meta/history.log" 2>/dev/null
 
   if [ "$AUTO_DELETE" = "1" ]; then

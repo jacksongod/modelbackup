@@ -1,6 +1,7 @@
 # mbak configuration template — copy to `config` and edit for your setup.
 # Plain shell KEY=value. Anything set in `config` overrides the built-in defaults.
 # Command-line flags override the config file.
+# Note: `config` is shell-sourced (not just data), so only trust files you wrote.
 
 # ---- Where backups go ----------------------------------------------------
 NAS_HOST=192.168.1.10
