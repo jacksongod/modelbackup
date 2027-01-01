@@ -4,6 +4,12 @@ Back up individual local LLM model folders to an SMB share — one folder per mo
 
 It streams files straight to the share with `rsync` (no local staging), checks the share copy before deleting anything, and skips models that are already backed up.
 
+## Platform
+
+Tested on **macOS** (stock bash 3.2, SMB share, `~/.omlx/models` and `~/.mtplx/models`).
+
+The script is plain bash plus `rsync`, `find`, `stat`, and `shasum`, so it should mostly work on Linux or other Unix-like systems too — but that is **untested**. A few spots use macOS-isms (`stat -f`, `mount_smbfs`), so a couple of small tweaks may be needed. The model roots are not hardcoded: set `SRC_ROOTS` in `config` to wherever your model folders live.
+
 ## Setup
 
 1. Copy the template and edit it for your setup:
@@ -12,13 +18,17 @@ It streams files straight to the share with `rsync` (no local staging), checks t
    cp config.example config
    ```
 
-2. Mount the share:
+   Set `NAS_HOST`, `NAS_SHARE`, `NAS_USER`, `DEST_ROOT`, and `SRC_ROOTS` to match your machine.
+
+2. Mount the share, then run `mbak`. On macOS:
 
    ```bash
    ./mbak mount
    ```
 
    Or use Finder: `⌘K` → `smb://youruser@192.168.1.10/myshare`.
+
+   On Linux or other systems, mount the share any way you like (e.g. `mount.cifs`) — `mbak` only needs the destination folder to be accessible.
 
 ## Everyday commands
 
