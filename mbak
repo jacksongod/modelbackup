@@ -58,7 +58,7 @@ CMD=""
 # so "mbak --dest=/x list" and "mbak backup 4" both parse correctly.
 is_command_word() {
   case "$1" in
-    list|status|probe|test|mount|unmount|verify|delete|restore|backup|archived|arch|purge-cache|help|doctor) return 0 ;;
+    list|status|probe|test|mount|unmount|verify|delete|restore|backup|archived|arch|purge-cache|help|doctor|auto) return 0 ;;
   esac
   return 1
 }
@@ -814,8 +814,12 @@ delete_local() {  # <dir> <ask:0|1> <copy on the share, or "">
     echo "  (--yes: not deleting on your behalf. Run: ./mbak delete \"$(basename "$dir")\")"
     return 0
   fi
-  printf "  Delete the local copy and reclaim %s? [y/N] " "$(human $(dir_stats "$dir" | cut -d' ' -f1))"
-  read ans
+  if [ "$ASSUME_NO" = "1" ]; then
+    ans="y"
+  else
+    printf "  Delete the local copy and reclaim %s? [y/N] " "$(human $(dir_stats "$dir" | cut -d' ' -f1))"
+    read ans
+  fi
   case "$ans" in y|Y|yes|YES) ;; *) echo "  kept"; return 0 ;; esac
   before=$(df -k / | awk 'NR==2{print $4}')
   echo "  deleting $dir ..."
@@ -1096,7 +1100,7 @@ cmd_backup() {
 }
 
 run_picks() {
-  local n
+  local n ok=0 fail=0
   STOP_BATCH=0
   n=$(printf '%s\n' "$PICKS" | grep -c '.')
   [ -z "$PICKS" ] && n=0
@@ -1109,13 +1113,33 @@ run_picks() {
     [ -z "$i" ] && continue
     [ "$STOP_BATCH" = "1" ] && { echo "${C_YEL}stopped the rest of the batch: the share went away${C_OFF}"; break; }
     status_of "${MODEL_KEYS[$i]}" "${MODEL_PATHS[$i]}"
-    do_backup "${MODEL_KEYS[$i]}" "${MODEL_PATHS[$i]}"
+    if do_backup "${MODEL_KEYS[$i]}" "${MODEL_PATHS[$i]}"; then ok=$((ok + 1)); else fail=$((fail + 1)); fi
   done 3<<EOF
 $PICKS
 EOF
   hr
+  echo "batch: $ok succeeded, $fail failed"
   echo "run ${C_CYN}./mbak list${C_OFF} to re-check · ${C_CYN}./mbak delete <number>${C_OFF} to free space"
   return 0
+}
+
+cmd_auto() {
+  # Unattended batch: back up only not-yet-backed-up models (selector n),
+  # no prompts. --delete-after (already parsed) deletes each local copy after
+  # its share copy verifies; loaded models are kept by delete_local's guard.
+  acquire_lock || return 1
+  share_ready || { mount_instructions; return 1; }
+  collect_models
+  [ "$NMODELS" = "0" ] && { echo "no models found under: $SRC_ROOTS"; return 1; }
+  build_excludes
+  SELECTORS="n"
+  ASSUME_NO=1
+  resolve_selectors
+  if [ -z "$PICKS" ]; then
+    echo "nothing new to back up — everything is already on the share"
+    return 0
+  fi
+  run_picks
 }
 
 # --------------------------------------------------------------------------
@@ -1355,6 +1379,9 @@ mbak — back up individual oMLX / MTPLX model folders to the SMB share
   ./mbak list                the list, read-only (models you still have)
   ./mbak archived            what the share holds — including models you deleted
   ./mbak doctor              health check: config, share, local/archived counts
+  ./mbak auto                unattended: back up only not-yet-backed-up models
+                             (--delete-after deletes each local copy once its
+                             share copy verifies; loaded models are kept)
   ./mbak probe               host reachability, share listing, free space
   ./mbak mount               sudo mount_smbfs, password prompted (nothing stored)
   ./mbak unmount             force-release a wedged share after a dropped link
@@ -1433,6 +1460,7 @@ case "$CMD" in
   restore)       cmd_restore ;;
   archived|arch) cmd_archived ;;
   doctor)        cmd_doctor ;;
+  auto)          cmd_auto ;;
   purge-cache)   cmd_purge_cache ;;
   help|--help)   cmd_help ;;
   *)             echo "unknown command: $CMD — ./mbak help"; exit 1 ;;

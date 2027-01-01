@@ -28,6 +28,8 @@ It streams files straight to the share with `rsync` (no local staging), checks t
 ./mbak backup 1,3                 # back up by list number, or by name / n / a
 ./mbak backup --only=n            # back up only models not already backed up
 ./mbak backup --prune-extras 1    # after verify, remove share-only stale files
+./mbak auto                       # back up only not-yet-backed-up models, no prompts
+./mbak auto --delete-after        # ...and delete each local copy once verified
 ./mbak verify                     # fast check: names + sizes
 ./mbak --verify=sha verify        # byte-level check (slower)
 ./mbak delete 1                   # delete a local copy after checking the share copy

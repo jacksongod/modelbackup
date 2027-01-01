@@ -122,12 +122,12 @@ out=$(run_mbak delete .mtplx/TestModelTwo) || fail "delete without backup failed
 expect_contains "$out" "refusing: no backup of this model exists on the share"
 [ -d "$MTPLX_MODELS/TestModelTwo" ] || fail "local model was deleted without a share copy"
 
-# 6. backup --only=n backs up only the not-yet-backed-up model.
-out=$(run_mbak backup --only=n) || fail "backup --only=n failed: $out"
+# 6. auto backs up only the not-yet-backed-up model.
+out=$(run_mbak auto) || fail "auto failed: $out"
 expect_contains "$out" "TestModelTwo"
-[ -f "$FAKE_SHARE/.mtplx/TestModelTwo/model.safetensors" ] || fail "share copy missing after backup --only=n"
+[ -f "$FAKE_SHARE/.mtplx/TestModelTwo/model.safetensors" ] || fail "share copy missing after auto"
 
-out=$(run_mbak --offline list) || fail "offline list after --only=n failed"
+out=$(run_mbak --offline list) || fail "offline list after auto failed"
 assert_status "$out" 1 "recorded"
 assert_status "$out" 2 "recorded"
 
@@ -154,5 +154,14 @@ if out=$(run_mbak restore NoSuchModel "$RESTORE_TARGET"); then
   fail "restore NoSuchModel unexpectedly succeeded"
 fi
 expect_contains "$out" "no backup matches: NoSuchModel"
+
+# 11. auto --delete-after backs up a brand-new model and removes its local copy.
+mkdir -p "$OMLX_MODELS/TestModelThree"
+printf 'weights3' > "$OMLX_MODELS/TestModelThree/model.safetensors"
+printf '{"config": true}' > "$OMLX_MODELS/TestModelThree/config.json"
+out=$(run_mbak auto --delete-after) || fail "auto --delete-after failed: $out"
+expect_contains "$out" "TestModelThree"
+[ -f "$FAKE_SHARE/.omlx/TestModelThree/model.safetensors" ] || fail "share copy missing after auto --delete-after"
+[ ! -d "$OMLX_MODELS/TestModelThree" ] || fail "local model not deleted by auto --delete-after"
 
 echo "all mbak tests passed"
